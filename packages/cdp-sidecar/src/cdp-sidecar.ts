@@ -249,8 +249,13 @@ export class CdpSidecar {
   async #inject(message: Extract<HubToSidecarMessage, { type: 'BLIND_SECRET_INJECT' }>): Promise<void> {
     let success = false;
     const form = this.#form;
+    const operator = message.operatorLeaseId !== undefined;
+    const controlled = operator
+      ? this.#gate.paused && this.#lease !== undefined && this.#lease.leaseId === message.operatorLeaseId &&
+        this.#lease.expiresAt > Date.now()
+      : !this.#gate.paused && !this.#lease;
     if (!form || form.recheckAt !== undefined || form.expiresAt <= Date.now() || !this.#origins.has(form.identity.origin) ||
-        this.#gate.paused || this.#lease || !this.#ready ||
+        !controlled || !this.#ready ||
         form.token !== message.formToken || form.identity.origin !== message.expectedTopLevelOrigin ||
         !Number.isInteger(message.maskDurationMs) || message.maskDurationMs < 2_000 || message.maskDurationMs > maxMaskDurationMs ||
         typeof message.autoSubmit !== 'boolean' || typeof message.requestId !== 'string' ||
@@ -278,7 +283,7 @@ export class CdpSidecar {
       }
       form.recheckAt = Date.now() + 2_000;
       this.#injecting = false;
-      if (!this.#closed) {
+      if (!this.#closed && !operator) {
         this.#gate.resume();
       }
       this.#ack(message.requestId, success);

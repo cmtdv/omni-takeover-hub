@@ -5,7 +5,7 @@ import {
 import type { BrowserSecretFields, HubToSidecarMessage } from '@omni-hub/shared-types';
 
 type SecretMessage = Extract<HubToSidecarMessage, { type: 'BLIND_SECRET_INJECT' }>;
-type SecretRequest = Pick<SecretMessage, 'requestId' | 'formToken' | 'expectedTopLevelOrigin' | 'autoSubmit' | 'maskDurationMs'>;
+type SecretRequest = Pick<SecretMessage, 'requestId' | 'formToken' | 'expectedTopLevelOrigin' | 'autoSubmit' | 'maskDurationMs' | 'operatorLeaseId'>;
 
 const maxPlaintextBytes = 32 * 1024;
 
@@ -38,6 +38,7 @@ export function sealBrowserSecret(
       requestId: request.requestId,
       expectedTopLevelOrigin: request.expectedTopLevelOrigin,
       formToken: request.formToken,
+      operatorLeaseId: request.operatorLeaseId,
       senderPublicKeySpkiBase64: sender.publicKeySpkiBase64,
       encryptedPayloadBase64: encrypted.toString('base64'),
       ivBase64: iv.toString('base64'),
@@ -118,6 +119,6 @@ function deriveKey(privateKey: KeyObject, peerSpki: string, iv: Buffer): Buffer 
 function aad(deviceId: string, request: SecretRequest): Buffer {
   return Buffer.from(JSON.stringify([
     'omni-hub browser autofill v1', deviceId, request.requestId, request.formToken,
-    request.expectedTopLevelOrigin, request.autoSubmit, request.maskDurationMs,
+    request.expectedTopLevelOrigin, request.autoSubmit, request.maskDurationMs, request.operatorLeaseId ?? null,
   ]), 'utf8');
 }

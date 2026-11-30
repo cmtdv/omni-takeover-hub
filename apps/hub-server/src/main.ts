@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { EncryptedDpapiVaultStore } from '@omni-hub/dpapi-vault';
+import { chooseAppleExport, EncryptedDpapiVaultStore } from '@omni-hub/dpapi-vault';
 import { HubDatabase } from './db/index.js';
 import { createHubServer } from './gateway/server.js';
 import type { HubCredentialSource } from './gateway/hub-control.js';
@@ -38,6 +38,23 @@ async function main(): Promise<void> {
     ? new EncryptedDpapiVaultStore(resolve(root, process.env.DPAPI_VAULT_PATH ?? './data/apple-passwords.dpapi'))
     : undefined;
   const onePassword = new OnePasswordServiceAccountProvider();
+  const refreshAppleMetadata = async () => {
+    for (const metadata of await apple?.listMetadata() ?? []) {
+      db.saveCredentialMetadata(metadata);
+    }
+  };
+  let appleDialogOpen = false;
+  async function localAppleDialog<T>(action: () => Promise<T>): Promise<T> {
+    if (appleDialogOpen) {
+      throw new Error('A local Apple Passwords action is already open');
+    }
+    appleDialogOpen = true;
+    try {
+      return await action();
+    } finally {
+      appleDialogOpen = false;
+    }
+  }
   const sources: HubCredentialSource = {
     resolve: async (metadata, target, includeTotp) => {
       if (metadata.source === '1password-service-account') {
@@ -49,11 +66,20 @@ async function main(): Promise<void> {
       return apple.resolveSecret(metadata.credentialId, { includeTotp, allowedOrigin: target.origin });
     },
     addOnePassword: (credentialId, target) => onePassword.getMetadata(credentialId, target),
+    chooseAppleImport: apple && (() => localAppleDialog(async () => {
+      const selection = await chooseAppleExport();
+      if (!selection) return null;
+      const imported = await apple.importApplePasswordsCsv(selection);
+      await refreshAppleMetadata();
+      return imported;
+    })),
+    importAppleClipboard: apple && ((input) => localAppleDialog(async () => {
+      await apple.importOperatorClipboard(input);
+      await refreshAppleMetadata();
+    })),
   };
   try {
-    for (const metadata of await apple?.listMetadata() ?? []) {
-      db.saveCredentialMetadata(metadata);
-    }
+    await refreshAppleMetadata();
     const { app } = await createHubServer({
       db, credentials: sources, access,
       consoleOrigins: (process.env.HUB_CONSOLE_ORIGINS ?? 'http://localhost:3000,http://127.0.0.1:3000')

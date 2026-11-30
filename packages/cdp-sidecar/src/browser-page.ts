@@ -94,6 +94,8 @@ export class BrowserPage {
     }
     await this.cdp.send('Input.dispatchMouseEvent', {
       type: event.kind, x: event.x, y: event.y, button: event.button ?? (event.kind === 'mouseMoved' ? 'none' : 'left'),
+      buttons: event.kind === 'mouseReleased' ? 0
+        : event.button === 'right' ? 2 : event.button === 'middle' ? 4 : event.button || event.kind === 'mousePressed' ? 1 : 0,
       clickCount: event.kind === 'mouseMoved' ? undefined : event.clickCount === 2 ? 2 : 1,
     });
   }

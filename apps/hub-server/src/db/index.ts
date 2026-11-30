@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AuditEntry,
+  AuditRecord,
   AutofillPolicyRule,
   CredentialMetadata,
   DeviceDescriptor,
@@ -7,16 +9,7 @@ import type {
 } from '@omni-hub/shared-types';
 import { schema } from './schema.js';
 
-export interface AuditEntry {
-  deviceId: string;
-  action: 'autofill' | 'takeover_acquire' | 'takeover_release';
-  outcome: 'succeeded' | 'denied' | 'failed' | 'expired';
-}
-
-export interface AuditRecord extends AuditEntry {
-  auditId: number;
-  createdAt: string;
-}
+export type { AuditEntry, AuditRecord } from '@omni-hub/shared-types';
 
 const interventionMessages: Record<InterventionEvent['reason'], string> = {
   unknown_credential: 'No matching credential is available.',

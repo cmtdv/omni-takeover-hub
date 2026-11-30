@@ -12,3 +12,14 @@ export type HubToConsoleMessage =
   | Extract<SidecarToHubMessage, { type: 'SCREENCAST_FRAME' }>;
 
 export const consoleWebSocketProtocol = 'omni-console-v1';
+
+export interface AuditEntry {
+  deviceId: string;
+  action: 'autofill' | 'takeover_acquire' | 'takeover_release';
+  outcome: 'succeeded' | 'denied' | 'failed' | 'expired';
+}
+
+export interface AuditRecord extends AuditEntry {
+  auditId: number;
+  createdAt: string;
+}

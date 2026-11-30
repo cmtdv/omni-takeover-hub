@@ -19,6 +19,8 @@ type Outcome = 'left_login' | 'still_in_login' | 'disconnected';
 export interface HubCredentialSource {
   resolve(metadata: CredentialMetadata, target: VerifiedAuthTarget, includeTotp: boolean): Promise<VaultSecretPayload | null>;
   addOnePassword?(credentialId: string, target: VerifiedAuthTarget): Promise<CredentialMetadata | null>;
+  chooseAppleImport?(): Promise<number | null>;
+  importAppleClipboard?(input: { url: string; username: string; label?: string }): Promise<void>;
 }
 
 interface Attempt {
@@ -248,6 +250,51 @@ export class HubControl {
     return true;
   }
 
+  async requestOperatorAutofill(holder: LeaseHolder): Promise<boolean> {
+    const peer = this.#peers.get(holder.deviceId);
+    if (!peer?.form || peer.pauseAck !== holder.leaseId || peer.attempt) {
+      return false;
+    }
+    try {
+      return await this.sessions.runHumanCommand(holder, async () => {
+        const { form } = peer;
+        if (!form) return false;
+        const target = { kind: 'web', origin: form.verifiedTopLevelOrigin } as const;
+        const findPolicy = () => this.#policy.evaluate({
+          deviceId: holder.deviceId, agentName: peer.principal.agentName, verifiedTarget: target,
+        });
+        const policy = findPolicy();
+        if (policy.status !== 'allowed') return false;
+        const metadata = this.db.listCredentialMetadata().find((item) =>
+          item.credentialId === policy.rule.credentialId && item.allowedOrigins.includes(target.origin));
+        if (!metadata) return false;
+        const kinds = new Set(form.fields.map((field) => field.kind));
+        const payload = await this.credentials.resolve(metadata, target, kinds.has('totp'));
+        const current = findPolicy();
+        const lease = this.sessions.getTakeover(holder.deviceId);
+        if (peer.form !== form || current.status !== 'allowed' ||
+            current.rule.ruleId !== policy.rule.ruleId || current.rule.credentialId !== metadata.credentialId ||
+            lease?.leaseId !== holder.leaseId || this.#peers.get(holder.deviceId) !== peer) {
+          return false;
+        }
+        const fields = selectFields(payload, kinds);
+        if (!fields) return false;
+        const envelope = sealBrowserSecret(peer.spki, holder.deviceId, {
+          requestId: randomUUID(), expectedTopLevelOrigin: target.origin, formToken: form.formToken,
+          autoSubmit: current.rule.autoSubmit, maskDurationMs: maskMs, operatorLeaseId: holder.leaseId,
+        }, fields);
+        peer.processedToken = form.formToken;
+        const outcome = await this.#sendAutofill(peer, form, envelope);
+        if (outcome !== 'disconnected') {
+          this.#audit(holder.deviceId, 'autofill', outcome === 'left_login' ? 'succeeded' : 'failed');
+        }
+        return outcome !== 'disconnected';
+      });
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     for (const deviceId of this.#waiters.keys()) {
       this.#finishWaiters(deviceId, false);
@@ -400,11 +447,8 @@ export class HubControl {
         this.#escalate(peer, origin, 'unknown_credential');
         return;
       }
-      const selected: BrowserSecretFields = {};
-      if (payload?.username && kinds.has('username')) selected.username = payload.username;
-      if (payload?.password && kinds.has('password')) selected.password = payload.password;
-      if (payload?.totpCode && kinds.has('totp')) selected.totp = payload.totpCode;
-      if ((!selected.password && !selected.totp) || (kinds.has('totp') && !selected.totp)) {
+      const selected = selectFields(payload, kinds);
+      if (!selected) {
         this.#audit(deviceId, 'autofill', 'denied');
         this.#escalate(peer, origin, 'unknown_credential');
         return;
@@ -549,7 +593,9 @@ export class HubControl {
   #resolveEvents(deviceId: string, predicate: (event: InterventionEvent) => boolean): void {
     for (const event of this.db.listInterventions()) {
       if (event.deviceId === deviceId && !event.resolvedAt && predicate(event)) {
-        this.db.saveIntervention({ ...event, resolvedAt: new Date().toISOString() });
+        const resolved = { ...event, resolvedAt: new Date().toISOString() };
+        this.db.saveIntervention(resolved);
+        this.#broadcast({ type: 'INTERVENTION', event: resolved });
       }
     }
   }
@@ -591,6 +637,17 @@ export class HubControl {
       return false;
     }
   }
+}
+
+function selectFields(
+  payload: VaultSecretPayload | null,
+  kinds: Set<keyof BrowserSecretFields>,
+): BrowserSecretFields | null {
+  const selected: BrowserSecretFields = {};
+  if (payload?.username && kinds.has('username')) selected.username = payload.username;
+  if (payload?.password && kinds.has('password')) selected.password = payload.password;
+  if (payload?.totpCode && kinds.has('totp')) selected.totp = payload.totpCode;
+  return (selected.password || selected.totp) && (!kinds.has('totp') || selected.totp) ? selected : null;
 }
 
 function validSpki(value: string): boolean {

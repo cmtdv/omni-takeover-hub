@@ -86,6 +86,8 @@ export type HubToSidecarMessage =
       requestId: string;
       expectedTopLevelOrigin: string;
       formToken: string;
+      /** Present for an operator-initiated autofill under an acknowledged lease. */
+      operatorLeaseId?: string;
       senderPublicKeySpkiBase64: string;
       /** AES-256-GCM ciphertext followed by its 16-byte authentication tag. */
       encryptedPayloadBase64: string;

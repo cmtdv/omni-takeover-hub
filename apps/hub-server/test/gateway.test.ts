@@ -208,3 +208,25 @@ it('enforces role separation and single-use origin-bound browser tickets', async
   expect(authorized.protocol).toBe(consoleWebSocketProtocol);
   await expect(browserSocket(consoleOrigin)).rejects.toThrow();
 });
+
+it('permits operator autofill only through the acknowledged lease and configured target', async () => {
+  const hub = await setup(true);
+  const route = `/api/devices/${deviceId}`;
+  const acquired = await hub.post(`${route}/lease`, { ttlMs: 10_000 });
+  const { lease } = acquired.json<{ lease: TakeoverLease }>();
+  hub.form('operator-form');
+  await waitFor(() => hub.local.messages.find((item) =>
+    item.type === 'DEVICE_UPDATED' && item.device.currentContext?.detectedAuthFields?.length));
+  expect((await hub.post(`${route}/autofill`, { leaseId: lease.leaseId })).statusCode).toBe(409);
+  hub.send({ type: 'AGENT_PAUSE_ACK', deviceId, leaseId: lease.leaseId });
+  await waitFor(() => hub.local.messages.find((item) => item.type === 'LEASE_READY'));
+  expect((await hub.post(`${route}/autofill`, { leaseId: lease.leaseId }, otherOperatorToken)).statusCode).toBe(409);
+  const request = hub.post(`${route}/autofill`, { leaseId: lease.leaseId });
+  const envelope = await hub.nextEnvelope();
+  expect(envelope.operatorLeaseId).toBe(lease.leaseId);
+  expect(openBrowserSecret(hub.keys.privateKey, deviceId, envelope).password).toBe(secret.password);
+  hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: envelope.requestId, success: true });
+  hub.send({ type: 'LOGIN_FORM_CLEARED', deviceId, formToken: 'operator-form' });
+  expect((await request).statusCode).toBe(200);
+  expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('HUMAN_TAKEOVER');
+});

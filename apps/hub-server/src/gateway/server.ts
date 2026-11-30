@@ -19,6 +19,7 @@ const releaseBody = z.object({ leaseId: identifier, resumeAgent: z.boolean().def
 const resetBody = z.object({ targetIdentifier });
 const deviceParams = z.object({ deviceId: identifier });
 const lookup = z.object({ credentialId: identifier, target: authTarget });
+const clipboardBody = z.object({ url: webOrigin, username: z.string().max(256), label: z.string().max(128).optional() });
 const policyInput = z.object({
   ruleId: identifier,
   enabled: z.boolean(),
@@ -130,6 +131,25 @@ export async function createHubServer(options: HubServerOptions) {
     return { credential: metadata };
   });
 
+  app.post('/api/credentials/apple/import', operator, async (_request, reply) => {
+    if (!options.credentials.chooseAppleImport) {
+      return unavailable(reply);
+    }
+    return { imported: await options.credentials.chooseAppleImport() };
+  });
+
+  app.post('/api/credentials/apple/clipboard', operator, async (request, reply) => {
+    const parsed = clipboardBody.safeParse(request.body);
+    if (!parsed.success) {
+      return invalid(reply);
+    }
+    if (!options.credentials.importAppleClipboard) {
+      return unavailable(reply);
+    }
+    await options.credentials.importAppleClipboard(parsed.data);
+    return { imported: true };
+  });
+
   app.post('/api/devices/:deviceId/lease', operator, async (request, reply) => {
     const params = deviceParams.safeParse(request.params);
     const body = acquireBody.safeParse(request.body ?? {});
@@ -172,10 +192,16 @@ export async function createHubServer(options: HubServerOptions) {
 
   app.post('/api/devices/:deviceId/autofill', operator, async (request, reply) => {
     const params = deviceParams.safeParse(request.params);
-    if (!params.success) {
+    const body = z.object({ leaseId: identifier.optional() }).safeParse(request.body ?? {});
+    if (!params.success || !body.success) {
       return invalid(reply);
     }
-    return control.requestAutofill(params.data.deviceId) ? { requested: true } : unavailable(reply);
+    const requested = body.data.leaseId
+      ? await control.requestOperatorAutofill({
+        ...params.data, leaseId: body.data.leaseId, operatorId: principalOf(request, 'operator')!.operatorId,
+      })
+      : control.requestAutofill(params.data.deviceId);
+    return requested ? { requested: true } : unavailable(reply);
   });
 
   app.post('/api/console-ticket', operator, async (request, reply) => {
