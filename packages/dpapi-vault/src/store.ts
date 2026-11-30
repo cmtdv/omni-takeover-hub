@@ -7,6 +7,7 @@ import { normalizeWebOrigins, parseApplePasswordsCsv, type AppleCredential } fro
 import { withAppleCsv } from './import-file.js';
 import type { DpapiVaultStore } from './index.js';
 import { captureConfirmedClipboard } from './operator-clipboard.js';
+import { generateVaultTotp } from './totp.js';
 import { maxVaultBytes, WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';
 
 interface StoredCredential extends AppleCredential {
@@ -41,9 +42,19 @@ export class EncryptedDpapiVaultStore implements DpapiVaultStore {
     }));
   }
 
-  async resolveSecret(credentialId: string): Promise<VaultSecretPayload | null> {
+  async resolveSecret(
+    credentialId: string,
+    options?: { includeTotp?: boolean },
+  ): Promise<VaultSecretPayload | null> {
     const record = (await this.#read()).find((item) => item.credentialId === credentialId);
-    return record ? { credentialId, username: record.username, password: record.password } : null;
+    if (!record) {
+      return null;
+    }
+    const payload = { credentialId, username: record.username, password: record.password };
+    if (options?.includeTotp && record.otpAuth) {
+      return { ...payload, totpCode: await generateVaultTotp(record.otpAuth) };
+    }
+    return payload;
   }
 
   async importApplePasswordsCsv(csvFilePath: string, shredAfterImport = false): Promise<number> {

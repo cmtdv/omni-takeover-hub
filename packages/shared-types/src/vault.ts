@@ -62,6 +62,11 @@ export interface BlindAutofillRequest {
   requestedFields: Array<'username' | 'password' | 'totp'>;
 }
 
+/** Set by the device adapter after verifying the active top-level origin or app. */
+export type VerifiedAuthTarget =
+  | { kind: 'web'; origin: string }
+  | { kind: 'mobile'; appId: string };
+
 export interface BlindAutofillOutcome {
   requestId: string;
   status: 'injected' | 'denied_by_policy' | 'circuit_open' | 'credential_not_found' | 'injection_error';

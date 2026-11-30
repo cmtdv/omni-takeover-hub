@@ -67,6 +67,16 @@ export function runWindowsHelper(script: string, input: Buffer, timeout = 15_000
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
       timeout,
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        WINDIR: process.env.WINDIR,
+        USERPROFILE: process.env.USERPROFILE,
+        LOCALAPPDATA: process.env.LOCALAPPDATA,
+        APPDATA: process.env.APPDATA,
+        TEMP: process.env.TEMP,
+        TMP: process.env.TMP,
+        PATH: process.env.PATH,
+      },
     });
 
     const chunks: Buffer[] = [];

@@ -4,8 +4,9 @@ import type { CredentialMetadata, VaultSecretPayload } from '@omni-hub/shared-ty
 export interface DpapiVaultStore {
   listMetadata(): Promise<CredentialMetadata[]>;
   importApplePasswordsCsv(csvFilePath: string, shredAfterImport?: boolean): Promise<number>;
-  resolveSecret(credentialId: string): Promise<VaultSecretPayload | null>;
+  resolveSecret(credentialId: string, options?: { includeTotp?: boolean }): Promise<VaultSecretPayload | null>;
 }
 
 export { EncryptedDpapiVaultStore } from './store.js';
 export { WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';
+export { generateVaultTotp } from './totp.js';
