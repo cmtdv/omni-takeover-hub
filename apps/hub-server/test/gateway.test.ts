@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { setTimeout } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -234,6 +235,14 @@ it('permits operator autofill only through the acknowledged lease and configured
 
 it('routes authorized Android video, local control and masked autofill through the same registry', async () => {
   const hub = await setup(false);
+  const slowMessages: HubToConsoleMessage[] = [];
+  const slowConsole = Object.assign(new EventEmitter(), {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 1_500_000,
+    send: (payload: string) => slowMessages.push(JSON.parse(payload) as HubToConsoleMessage),
+    terminate() { this.emit('close'); },
+  });
+  hub.control.acceptConsole(slowConsole as unknown as WebSocket, 'operator');
   const mobileId = 'fixture-android';
   const appId = 'com.example.fixture';
   hub.db.saveCredentialMetadata({
@@ -267,6 +276,10 @@ it('routes authorized Android video, local control and masked autofill through t
   const masked = await waitFor(() => hub.local.messages.find((item) =>
     item.type === 'SCREENCAST_FRAME' && item.deviceId === mobileId && item.masked));
   expect(masked.dataBase64).toBe('');
+  expect(slowMessages).not.toContainEqual(expect.objectContaining({ type: 'ANDROID_VIDEO' }));
+  expect(slowMessages).toContainEqual(expect.objectContaining({
+    type: 'SCREENCAST_FRAME', deviceId: mobileId, masked: true, dataBase64: '',
+  }));
   await waitFor(() => hub.db.listAudit().find((row) => row.deviceId === mobileId && row.action === 'autofill'));
   expect(sendText).toHaveBeenCalledExactlyOnceWith(secret.password);
   expect(hub.resolve).toHaveBeenCalledWith(expect.objectContaining({ credentialId: secret.credentialId }), { kind: 'mobile', appId }, false);

@@ -813,9 +813,11 @@ export class HubControl {
   }
 
   #broadcast(message: HubToConsoleMessage, operatorId?: string): void {
+    const videoPayload = message.type === 'ANDROID_VIDEO' ||
+      (message.type === 'SCREENCAST_FRAME' && !message.masked);
     for (const [socket, owner] of this.#consoles) {
       if ((operatorId === undefined || owner === operatorId) &&
-          ((message.type !== 'SCREENCAST_FRAME' && message.type !== 'ANDROID_VIDEO') || socket.bufferedAmount < 1_500_000)) {
+          (!videoPayload || socket.bufferedAmount < 1_500_000)) {
         this.#send(socket, message);
       }
     }
