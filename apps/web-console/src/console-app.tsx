@@ -190,7 +190,7 @@ export function ConsoleApp() {
         </section>}
       </> : <Settings key={tab} hub={hub} page={tab} />)}
     </main>
-    {!signedOut && selected && (selected.streamInfo.transport === 'uvc-capture' ? (
+    {!signedOut && selected && (['uvc-capture', 'airplay-uxplay'].includes(selected.streamInfo.transport) ? (
       <Dialog title={selected.name} onClose={() => select()} wide>
         <div className="dialog__content takeover">
           <div className="section-bar takeover__bar"><Badge state={selected.state} /></div>

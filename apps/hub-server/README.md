@@ -31,3 +31,19 @@ Set `HUB_UVC_PREVIEW_JSON` to enable a local iPhone capture-card preview. Leave 
 ```
 
 The host needs FFmpeg with DirectShow support. Use the video input name printed by `ffmpeg -hide_banner -list_devices true -f dshow -i dummy` on the Windows host. The adapter streams one JPEG per second to authenticated operator consoles. It opens only the configured video input and does not record frames or transmit audio. Preview devices do not have a control lease or a browser login target. If the capture stops, fix the local input and restart the Hub.
+
+## AirPlay preview
+
+Set `HUB_AIRPLAY_PREVIEW_JSON` to enable an H.264 preview from a separately managed [UxPlay 1.73 or later](https://github.com/FDH2/UxPlay). Use an ID distinct from the other devices. Reserve the configured UDP port and the next port for local RTP and RTCP.
+
+```json
+{"deviceId":"ios-airplay","name":"iPhone AirPlay preview","rtpPort":38000,"width":1280,"height":720}
+```
+
+On the Hub host, start UxPlay in a local terminal and pair the authorized phone by entering the one-time PIN on the phone. Use an isolated trusted network for the AirPlay receiver. Enable H.264 mirroring and keep UxPlay's H.265 and recording options disabled.
+
+```powershell
+uxplay -n "Omni iPhone Preview" -pin -reg -as 0 -vrtp "pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=38000"
+```
+
+The Hub receives video on loopback and sends one JPEG per second to authenticated operators. After capture stops, the preview goes offline and the Hub retries the local receiver automatically. Keep the AirPlay pairing terminal local. The Hub does not manage pairing, store frames, or expose a control lease for this preview.

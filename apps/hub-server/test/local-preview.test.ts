@@ -1,8 +1,8 @@
 import { expect, it } from 'vitest';
-import { MjpegCaptureDecoder, uvcArguments } from '../src/bridges/ios-preview/uvc-preview.js';
+import { airplayInput, MjpegCaptureDecoder, uvcArguments } from '../src/bridges/ios-preview/local-preview.js';
 
 function framePart(frame: Buffer): Buffer {
-  const header = `--omni-uvc-preview\r\nContent-type: image/jpeg\r\nContent-length: ${frame.length}\r\n\r\n`;
+  const header = `--omni-local-preview\r\nContent-type: image/jpeg\r\nContent-length: ${frame.length}\r\n\r\n`;
   return Buffer.concat([Buffer.from(header), frame, Buffer.from('\r\n')]);
 }
 
@@ -17,10 +17,22 @@ it('handles frame boundaries split over pipe reads and multiple frames in one re
 });
 
 it('drops oversized or invalid frames without surfacing their content', () => {
-  const header = '--omni-uvc-preview\r\nContent-type: image/jpeg\r\nContent-length: 2000001\r\n\r\n';
-  expect(() => new MjpegCaptureDecoder().push(Buffer.from(header))).toThrow(/^Invalid UVC frame length$/);
+  const header = '--omni-local-preview\r\nContent-type: image/jpeg\r\nContent-length: 2000001\r\n\r\n';
+  expect(() => new MjpegCaptureDecoder().push(Buffer.from(header))).toThrow(/^Invalid preview frame length$/);
   expect(() => new MjpegCaptureDecoder().push(framePart(Buffer.from('fixture text'))))
-    .toThrow(/^Invalid UVC JPEG frame$/);
+    .toThrow(/^Invalid preview JPEG frame$/);
+});
+
+it('builds a video-only loopback RTP input and reserves space for RTCP', () => {
+  const options = { rtpPort: 38000, width: 1280, height: 720 };
+  const { args, sdp } = airplayInput(options);
+  expect(args.slice(4, 10)).toEqual(['-protocol_whitelist', 'pipe,udp,rtp', '-localaddr', '127.0.0.1', '-allowed_media_types', 'video']);
+  expect(args).toContain('-an');
+  expect(args.at(-1)).toBe('pipe:1');
+  expect(sdp).toContain('\r\nc=IN IP4 127.0.0.1\r\n');
+  expect(sdp).toContain('\r\nm=video 38000 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n');
+  expect(() => airplayInput({ ...options, rtpPort: 65_535 })).toThrow('Invalid local AirPlay RTP port');
+  expect(() => airplayInput({ ...options, width: 1281 })).toThrow('Invalid local preview dimensions');
 });
 
 it('restricts capture arguments to the configured DirectShow video device', () => {

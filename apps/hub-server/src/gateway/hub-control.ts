@@ -202,15 +202,17 @@ export class HubControl {
     this.#emitDevice(deviceId);
   }
 
-  attachUvcPreview(binding: { deviceId: string; name: string; width: number; height: number }) {
-    const { deviceId, name, width, height } = binding;
+  attachLocalPreview(binding: {
+    deviceId: string; name: string; width: number; height: number; transport: 'uvc-capture' | 'airplay-uxplay';
+  }) {
+    const { deviceId, name, width, height, transport } = binding;
     if (this.#peers.has(deviceId) || this.#android.has(deviceId) || this.#localPreviews.has(deviceId)) {
       throw new Error('Device identity is already in use');
     }
     const owner = {};
     this.sessions.registerDevice({
       deviceId, name, kind: 'ios-phone', tags: [], lastSeenAt: new Date().toISOString(),
-      streamInfo: { width, height, fps: 1, transport: 'uvc-capture' },
+      streamInfo: { width, height, fps: 1, transport },
     });
     this.#localPreviews.set(deviceId, owner);
     this.#emitDevice(deviceId);
