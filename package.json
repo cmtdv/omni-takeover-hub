@@ -1,0 +1,17 @@
+{
+  "name": "omni-takeover-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Unified Cloud Bot Browser & Real Mobile (Android / Anti-Risk iOS ESP32 BLE HID) Takeover Hub with Unattended 1Password & Apple Passwords Autofill on Windows 11",
+  "packageManager": "pnpm@10.0.0",
+  "engines": {
+    "node": ">=20.10.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:server": "pnpm --filter @omni-hub/hub-server dev",
+    "dev:web": "pnpm --filter @omni-hub/web-console dev"
+  }
+}
