@@ -405,3 +405,23 @@ it('routes authorized Android video, local control and masked autofill through t
   hub.control.detachAndroid(mobileId);
   expect(hub.control.sessions.getDevice(mobileId)?.state).toBe('OFFLINE');
 });
+
+it.each(['uvc-capture', 'airplay-uxplay'] as const)('publishes operator-only %s preview without control actions', async (transport) => {
+  const hub = await setup(false);
+  const previewId = 'fixture-preview';
+  const preview = hub.control.attachLocalPreview({ deviceId: previewId, name: 'Fixture preview', width: 640, height: 480, transport });
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  expect(hub.control.sessions.getDevice(previewId)?.state).toBe('OFFLINE');
+  preview.publish(jpeg);
+  const frame = await waitFor(() => hub.local.messages.find((message) =>
+    message.type === 'SCREENCAST_FRAME' && message.deviceId === previewId));
+  expect(frame).toMatchObject({ dataBase64: jpeg.toString('base64'), viewport: { width: 640, height: 480 } });
+  expect(hub.control.sessions.getDevice(previewId)).toMatchObject({ state: 'PREVIEW_ONLY', streamInfo: { transport } });
+  expect((await hub.post(`/api/devices/${previewId}/lease`, {})).statusCode).toBe(409);
+  expect(await hub.control.requestHuman(previewId, agentName, origin)).toBe(false);
+  expect(hub.resolve).not.toHaveBeenCalled();
+  preview.offline();
+  expect(hub.control.sessions.getDevice(previewId)?.state).toBe('OFFLINE');
+  preview.publish(jpeg);
+  expect(hub.control.sessions.getDevice(previewId)?.state).toBe('PREVIEW_ONLY');
+});

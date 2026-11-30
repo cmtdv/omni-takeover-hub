@@ -74,6 +74,7 @@ export class HubControl {
   readonly #policy: AutofillPolicyEngine;
   readonly #peers = new Map<string, Peer>();
   readonly #android = new Map<string, AndroidPeer>();
+  readonly #localPreviews = new Map<string, object>();
   readonly #consoles = new Map<WebSocket, string>();
   readonly #waiters = new Map<string, Set<Waiter>>();
 
@@ -115,7 +116,7 @@ export class HubControl {
         if (!peer) {
           if (message.type !== 'SIDECAR_REGISTER' || !validSpki(message.publicKeySpkiBase64) ||
               message.agentName !== principal.agentName || this.#peers.has(principal.deviceId) ||
-              this.#android.has(principal.deviceId)) {
+              this.#android.has(principal.deviceId) || this.#localPreviews.has(principal.deviceId)) {
             socket.close(1008);
             return;
           }
@@ -169,7 +170,9 @@ export class HubControl {
 
   attachAndroid(binding: ConnectedAndroid, driver: AndroidScrcpyDriver, lost: () => void): void {
     const { deviceId } = binding;
-    if (this.#peers.has(deviceId) || this.#android.has(deviceId)) throw new Error('Device identity is already in use');
+    if (this.#peers.has(deviceId) || this.#android.has(deviceId) || this.#localPreviews.has(deviceId)) {
+      throw new Error('Device identity is already in use');
+    }
     const { width, height } = driver.viewport;
     const peer: AndroidPeer = {
       binding, driver, observing: false, lastPreview: -Infinity, width, height,
@@ -201,6 +204,41 @@ export class HubControl {
     this.sessions.transitionState(deviceId, 'OFFLINE');
     this.#finishWaiters(deviceId, false);
     this.#emitDevice(deviceId);
+  }
+
+  attachLocalPreview(binding: {
+    deviceId: string; name: string; width: number; height: number; transport: 'uvc-capture' | 'airplay-uxplay';
+  }) {
+    const { deviceId, name, width, height, transport } = binding;
+    if (this.#peers.has(deviceId) || this.#android.has(deviceId) || this.#localPreviews.has(deviceId)) {
+      throw new Error('Device identity is already in use');
+    }
+    const owner = {};
+    this.sessions.registerDevice({
+      deviceId, name, kind: 'ios-phone', tags: [], lastSeenAt: new Date().toISOString(),
+      streamInfo: { width, height, fps: 1, transport },
+    });
+    this.#localPreviews.set(deviceId, owner);
+    this.#emitDevice(deviceId);
+    return {
+      publish: (jpeg: Buffer) => {
+        if (this.#localPreviews.get(deviceId) !== owner) return;
+        if (this.sessions.getDevice(deviceId)?.state !== 'PREVIEW_ONLY') {
+          if (!this.sessions.transitionState(deviceId, 'PREVIEW_ONLY')) return;
+          this.#emitDevice(deviceId);
+        }
+        this.#broadcast({
+          type: 'SCREENCAST_FRAME', deviceId, timestamp: Date.now(), format: 'jpeg',
+          dataBase64: jpeg.toString('base64'), topLevelOrigin: '', pageTitle: '', masked: false,
+          viewport: { width, height },
+        });
+      },
+      offline: () => {
+        if (this.#localPreviews.get(deviceId) !== owner) return;
+        this.sessions.transitionState(deviceId, 'OFFLINE');
+        this.#emitDevice(deviceId);
+      },
+    };
   }
 
   acquire(deviceId: string, operatorId: string, reason: TakeoverLease['reason'], ttlMs: number): TakeoverLease | null {
@@ -381,6 +419,8 @@ export class HubControl {
     for (const deviceId of this.#android.keys()) {
       this.detachAndroid(deviceId);
     }
+    for (const deviceId of this.#localPreviews.keys()) this.sessions.transitionState(deviceId, 'OFFLINE');
+    this.#localPreviews.clear();
     for (const socket of this.#consoles.keys()) {
       socket.terminate();
     }

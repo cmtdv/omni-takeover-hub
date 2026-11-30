@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { chooseAppleExport, EncryptedDpapiVaultStore } from '@omni-hub/dpapi-vault';
 import { AndroidDiscovery } from './bridges/android/discovery.js';
+import { airplayInput, startLocalPreview, uvcArguments } from './bridges/ios-preview/local-preview.js';
 import { HubDatabase } from './db/index.js';
 import { createHubServer } from './gateway/server.js';
 import type { HubCredentialSource } from './gateway/hub-control.js';
@@ -27,6 +28,17 @@ const androidConfig = z.object({
   scrcpyServerPath: z.string().min(1),
   scrcpyServerSha256: z.string().regex(/^[a-fA-F0-9]{64}$/),
 });
+const previewConfig = z.object({
+  deviceId: identifier,
+  name: z.string().min(1).max(128),
+  width: z.number().int().default(1280),
+  height: z.number().int().default(720),
+});
+const uvcPreviewConfig = previewConfig.extend({
+  captureDevice: z.string().min(1).max(256),
+  deviceNumber: z.number().int().min(0).max(99).default(0),
+});
+const airplayPreviewConfig = previewConfig.extend({ rtpPort: z.number().int().min(1024).max(65_534) });
 
 async function main(): Promise<void> {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -39,7 +51,17 @@ async function main(): Promise<void> {
   }
   const access = accessConfig.parse(JSON.parse(process.env.HUB_ACCESS_JSON ?? '{}'));
   const android = process.env.HUB_ANDROID_JSON ? androidConfig.parse(JSON.parse(process.env.HUB_ANDROID_JSON)) : undefined;
-  const devices = [...access.sidecars.map(({ deviceId }) => deviceId), ...(android?.bindings.map(({ deviceId }) => deviceId) ?? [])];
+  const uvc = process.env.HUB_UVC_PREVIEW_JSON ? uvcPreviewConfig.parse(JSON.parse(process.env.HUB_UVC_PREVIEW_JSON)) : undefined;
+  const airplay = process.env.HUB_AIRPLAY_PREVIEW_JSON
+    ? airplayPreviewConfig.parse(JSON.parse(process.env.HUB_AIRPLAY_PREVIEW_JSON)) : undefined;
+  if (uvc) {
+    if (process.platform !== 'win32') throw new Error('UVC preview requires Windows DirectShow');
+    uvcArguments(uvc);
+  }
+  if (airplay) airplayInput(airplay);
+  const previews = [uvc, airplay].filter((preview) => preview !== undefined);
+  const devices = [...access.sidecars.map(({ deviceId }) => deviceId), ...(android?.bindings.map(({ deviceId }) => deviceId) ?? []),
+    ...previews.map(({ deviceId }) => deviceId)];
   if (new Set(devices).size !== devices.length ||
       (android && new Set(android.bindings.map(({ serial }) => serial)).size !== android.bindings.length)) {
     throw new Error('Device bindings must be unique');
@@ -108,12 +130,20 @@ async function main(): Promise<void> {
       ...android, scrcpyServerPath: resolve(root, android.scrcpyServerPath),
       adbPath: process.env.ADB_PATH ?? 'adb', ffmpegPath: process.env.FFMPEG_PATH ?? 'ffmpeg',
     }, (binding, driver, lost) => control.attachAndroid(binding, driver, lost), (deviceId) => control.detachAndroid(deviceId));
+    const stopPreviews: Array<() => Promise<void>> = [];
     app.addHook('onClose', async () => {
+      await Promise.all(stopPreviews.map((stop) => stop()));
       await discovery?.close();
     });
     try {
       await discovery?.start();
       await app.listen({ host, port });
+      for (const preview of previews) {
+        const destination = control.attachLocalPreview({
+          ...preview, transport: 'rtpPort' in preview ? 'airplay-uxplay' : 'uvc-capture',
+        });
+        stopPreviews.push(startLocalPreview(process.env.FFMPEG_PATH ?? 'ffmpeg', preview, destination.publish, destination.offline));
+      }
     } catch (error) {
       await app.close().catch(() => {});
       throw error;

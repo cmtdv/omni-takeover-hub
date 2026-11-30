@@ -6,7 +6,7 @@ import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from '@yume-chan/adb-scrcpy';
 import { AndroidKeyEventAction, AndroidMotionEventAction, ScrcpyCodecOptions } from '@yume-chan/scrcpy';
 import { ReadableStream, WritableStream } from '@yume-chan/stream-extra';
 import type { AndroidTransport } from './android-driver.js';
-import { hostEnvironment } from './host-environment.js';
+import { hostEnvironment } from '../host-environment.js';
 
 const remoteServer = '/data/local/tmp/omni-scrcpy-server.jar';
 const scrcpyVersion = '3.3.3';
