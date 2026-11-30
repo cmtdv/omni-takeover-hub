@@ -9,7 +9,7 @@ import type { DeviceDescriptor, TakeoverLease } from '@omni-hub/shared-types';
 import { DeviceScreen } from './device-screen';
 import { Dialog } from './dialog';
 import type { ConsoleLease } from './console-state';
-import { kindLabels, needsAttention, sortDevices, stateLabels } from './console-state';
+import { kindLabels, listCompanionCandidates, needsAttention, sortDevices, stateLabels } from './console-state';
 import { useHub, type HubClient } from './hub-client';
 import { ClipboardDialog, Notice, Settings } from './policies';
 
@@ -190,7 +190,7 @@ export function ConsoleApp() {
         </section>}
       </> : <Settings key={tab} hub={hub} page={tab} />)}
     </main>
-    {!signedOut && selected && (['uvc-capture', 'airplay-uxplay'].includes(selected.streamInfo.transport) ? (
+    {!signedOut && selected && (selected.state === 'PREVIEW_ONLY' ? (
       <Dialog title={selected.name} onClose={() => select()} wide>
         <div className="dialog__content takeover">
           <div className="section-bar takeover__bar"><Badge state={selected.state} /></div>
@@ -201,6 +201,10 @@ export function ConsoleApp() {
       hub={hub} device={selected} lease={selectedLease} pending={pending} error={detailError}
       onAcquire={() => void acquire(selected)} onClose={() => void closeTakeover()}
       onHandback={() => void closeTakeover(true)}
+      onSwitchDevice={(targetDevice) => {
+        select(targetDevice.deviceId);
+        void acquire(targetDevice);
+      }}
     />)}
   </div>;
 }
@@ -228,7 +232,7 @@ function Badge({ state }: { state: DeviceDescriptor['state'] }) {
   return <span className={`badge badge--${state.toLowerCase()}`}><span className="dot" />{stateLabels[state]}</span>;
 }
 
-function Takeover({ device, hub, lease, pending, error, onClose, onAcquire, onHandback }: {
+function Takeover({ device, hub, lease, pending, error, onClose, onAcquire, onHandback, onSwitchDevice }: {
   device: DeviceDescriptor;
   hub: HubClient;
   lease?: ConsoleLease;
@@ -237,11 +241,15 @@ function Takeover({ device, hub, lease, pending, error, onClose, onAcquire, onHa
   onClose: () => void;
   onAcquire: () => void;
   onHandback: () => void;
+  onSwitchDevice: (target: DeviceDescriptor) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [failure, setFailure] = useState('');
   const [clipboard, setClipboard] = useState(false);
+  const [companionId, setCompanionId] = useState('');
+  const companions = listCompanionCandidates(hub.devices, device.deviceId);
+  const companion = companions.find((item) => item.deviceId === companionId);
   const canControl = Boolean(lease?.ready && hub.connection === 'connected' && Date.parse(lease.lease.expiresAt) > Date.now());
   const trip = hub.interventions.find((event) =>
     event.deviceId === device.deviceId && event.reason === 'circuit_breaker_tripped' && !event.resolvedAt);
@@ -255,16 +263,40 @@ function Takeover({ device, hub, lease, pending, error, onClose, onAcquire, onHa
     catch { setFailure('操作未完成。请核对设备状态、策略或 Hub 本地确认。'); }
     finally { setBusy(false); }
   }
-  return <Dialog title={device.name} onClose={onClose} wide>
+  const primaryScreen = <DeviceScreen device={device} frames={hub.frames} input={canControl && !busy && lease ? (event) => {
+    hub.send({ type: 'HUMAN_INPUT_EVENT', deviceId: device.deviceId, leaseId: lease.lease.leaseId, event });
+  } : undefined} />;
+
+  return <Dialog title={device.name} onClose={onClose} wide split={Boolean(companion)}>
     <div className="dialog__content takeover">
       <div className="section-bar takeover__bar">
         <div className="actions"><Badge state={device.state} /><span className="mono">{device.currentContext?.targetIdentifier ?? device.deviceId}</span></div>
-        <span role="status" className="takeover__mode">{canControl ? '控制权已确认'
-          : lease || pending ? '等待设备暂停确认' : '仅查看'}</span>
+        <div className="actions">
+          {companions.length > 0 && <label className="companion-select">
+            <span>同屏伴随</span>
+            <select aria-label="选择同屏伴随设备" value={companion?.deviceId ?? ''} onChange={(event) => setCompanionId(event.target.value)}>
+              <option value="">单画面</option>
+              {companions.map((item) => <option key={item.deviceId} value={item.deviceId}>
+                {item.name} ({kindLabels[item.kind]})
+              </option>)}
+            </select>
+          </label>}
+          <span role="status" className="takeover__mode">{canControl ? '控制权已确认'
+            : lease || pending ? '等待设备暂停确认' : '仅查看'}</span>
+        </div>
       </div>
-      <DeviceScreen device={device} frames={hub.frames} input={canControl && !busy && lease ? (event) => {
-        hub.send({ type: 'HUMAN_INPUT_EVENT', deviceId: device.deviceId, leaseId: lease.lease.leaseId, event });
-      } : undefined} />
+      {companion ? <div className="takeover__split">
+        {primaryScreen}
+        <aside className="companion-pane" aria-label={`伴随画面 ${companion.name}`}>
+          <div className="section-bar">
+            <div className="actions"><strong>{companion.name}</strong><Badge state={companion.state} /></div>
+            {companion.state !== 'PREVIEW_ONLY' && <button type="button" className="button button--small" onClick={() => onSwitchDevice(companion)}>
+              切换接管
+            </button>}
+          </div>
+          <DeviceScreen device={companion} frames={hub.frames} />
+        </aside>
+      </div> : primaryScreen}
       <Notice info={message} error={error || failure} />
       <div className="actions takeover__actions">
         {!lease && <button className="button button--primary" onClick={onAcquire}

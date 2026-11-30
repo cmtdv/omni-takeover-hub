@@ -9,6 +9,7 @@ import { sealBrowserSecret } from '@omni-hub/cdp-sidecar/secret-envelope';
 import type { AndroidScrcpyDriver } from '../bridges/android/android-driver.js';
 import type { ConnectedAndroid } from '../bridges/android/discovery.js';
 import type { AndroidLoginObservation } from '../bridges/android/ui-automator.js';
+import type { IosEsp32KvmDriver } from '../bridges/ios-kvm/esp32-kvm-driver.js';
 import type { HubDatabase, PendingAuthAttempt } from '../db/index.js';
 import { AutofillPolicyEngine } from '../policy/autofill-policy-engine.js';
 import { CircuitBreaker } from '../policy/circuit-breaker.js';
@@ -63,6 +64,15 @@ interface AndroidPeer extends InputLane {
   height: number;
 }
 
+interface IosKvmPeer extends InputLane {
+  deviceId: string;
+  name: string;
+  width: number;
+  height: number;
+  transport: 'uvc-capture' | 'airplay-uxplay';
+  driver: IosEsp32KvmDriver;
+}
+
 interface Waiter {
   finish(resumed: boolean): void;
 }
@@ -74,6 +84,7 @@ export class HubControl {
   readonly #policy: AutofillPolicyEngine;
   readonly #peers = new Map<string, Peer>();
   readonly #android = new Map<string, AndroidPeer>();
+  readonly #iosKvm = new Map<string, IosKvmPeer>();
   readonly #localPreviews = new Map<string, object>();
   readonly #consoles = new Map<WebSocket, string>();
   readonly #waiters = new Map<string, Set<Waiter>>();
@@ -115,8 +126,7 @@ export class HubControl {
         }
         if (!peer) {
           if (message.type !== 'SIDECAR_REGISTER' || !validSpki(message.publicKeySpkiBase64) ||
-              message.agentName !== principal.agentName || this.#peers.has(principal.deviceId) ||
-              this.#android.has(principal.deviceId) || this.#localPreviews.has(principal.deviceId)) {
+              message.agentName !== principal.agentName || this.#isIdInUse(principal.deviceId)) {
             socket.close(1008);
             return;
           }
@@ -162,15 +172,20 @@ export class HubControl {
         this.#send(socket, { type: 'LEASE_READY', lease });
       }
     }
-    for (const deviceId of this.#android.keys()) {
+    for (const deviceId of [...this.#android.keys(), ...this.#iosKvm.keys()]) {
       const lease = this.sessions.getTakeover(deviceId);
       if (lease?.operatorId === operatorId) this.#send(socket, { type: 'LEASE_READY', lease });
     }
   }
 
+  #isIdInUse(deviceId: string): boolean {
+    return this.#peers.has(deviceId) || this.#android.has(deviceId) ||
+      this.#iosKvm.has(deviceId) || this.#localPreviews.has(deviceId);
+  }
+
   attachAndroid(binding: ConnectedAndroid, driver: AndroidScrcpyDriver, lost: () => void): void {
     const { deviceId } = binding;
-    if (this.#peers.has(deviceId) || this.#android.has(deviceId) || this.#localPreviews.has(deviceId)) {
+    if (this.#isIdInUse(deviceId)) {
       throw new Error('Device identity is already in use');
     }
     const { width, height } = driver.viewport;
@@ -210,7 +225,7 @@ export class HubControl {
     deviceId: string; name: string; width: number; height: number; transport: 'uvc-capture' | 'airplay-uxplay';
   }) {
     const { deviceId, name, width, height, transport } = binding;
-    if (this.#peers.has(deviceId) || this.#android.has(deviceId) || this.#localPreviews.has(deviceId)) {
+    if (this.#isIdInUse(deviceId)) {
       throw new Error('Device identity is already in use');
     }
     const owner = {};
@@ -241,10 +256,66 @@ export class HubControl {
     };
   }
 
+  attachIosKvm(
+    binding: { deviceId: string; name: string; width: number; height: number; transport: 'uvc-capture' | 'airplay-uxplay'; agentName?: string },
+    driver: IosEsp32KvmDriver,
+  ) {
+    const { deviceId, name, width, height, transport, agentName } = binding;
+    if (this.#isIdInUse(deviceId)) {
+      throw new Error('Device identity is already in use');
+    }
+    const peer: IosKvmPeer = {
+      deviceId, name, width, height, transport, driver,
+      inputQueue: Promise.resolve(), queuedInput: 0,
+    };
+    this.sessions.registerDevice({
+      deviceId, name, agentName, kind: 'ios-phone', tags: ['esp32-kvm'], lastSeenAt: new Date().toISOString(),
+      streamInfo: { width, height, fps: 1, transport },
+    });
+    if (driver.connected) {
+      this.sessions.transitionState(deviceId, 'AGENT_ACTIVE');
+    }
+    this.#iosKvm.set(deviceId, peer);
+    this.#emitDevice(deviceId);
+    return {
+      publish: (jpeg: Buffer) => {
+        if (this.#iosKvm.get(deviceId) !== peer) return;
+        driver.updateFrame(jpeg);
+        const current = this.sessions.getDevice(deviceId);
+        if (current?.state === 'OFFLINE' && driver.connected) {
+          this.sessions.transitionState(deviceId, 'AGENT_ACTIVE');
+          this.#emitDevice(deviceId);
+        }
+        this.#broadcast({
+          type: 'SCREENCAST_FRAME', deviceId, timestamp: Date.now(), format: 'jpeg',
+          dataBase64: jpeg.toString('base64'), topLevelOrigin: '', pageTitle: '', masked: false,
+          viewport: { width, height },
+        });
+      },
+      offline: () => {
+        if (this.#iosKvm.get(deviceId) !== peer) return;
+        this.#queueInput(peer, () => driver.cancelPointer());
+        this.sessions.transitionState(deviceId, 'OFFLINE');
+        this.#finishWaiters(deviceId, false);
+        this.#emitDevice(deviceId);
+      },
+    };
+  }
+
+  detachIosKvm(deviceId: string): void {
+    const peer = this.#iosKvm.get(deviceId);
+    if (!peer) return;
+    this.#iosKvm.delete(deviceId);
+    this.#queueInput(peer, () => peer.driver.cancelPointer());
+    this.sessions.transitionState(deviceId, 'OFFLINE');
+    this.#finishWaiters(deviceId, false);
+    this.#emitDevice(deviceId);
+  }
+
   acquire(deviceId: string, operatorId: string, reason: TakeoverLease['reason'], ttlMs: number): TakeoverLease | null {
     const peer = this.#peers.get(deviceId);
-    const android = this.#android.get(deviceId);
-    if ((!peer || peer.socket.readyState !== 1) && !android) {
+    const localControllable = this.#android.has(deviceId) || (this.#iosKvm.get(deviceId)?.driver.connected ?? false);
+    if ((!peer || peer.socket.readyState !== 1) && !localControllable) {
       return null;
     }
     const lease = this.sessions.acquireTakeover(deviceId, operatorId, reason, ttlMs);
@@ -263,7 +334,8 @@ export class HubControl {
 
   renew(holder: LeaseHolder, ttlMs: number): TakeoverLease | null {
     const peer = this.#peers.get(holder.deviceId);
-    if ((!peer || peer.socket.readyState !== 1) && !this.#android.has(holder.deviceId)) {
+    const localControllable = this.#android.has(holder.deviceId) || (this.#iosKvm.get(holder.deviceId)?.driver.connected ?? false);
+    if ((!peer || peer.socket.readyState !== 1) && !localControllable) {
       return null;
     }
     const lease = this.sessions.renewTakeover(holder, ttlMs);
@@ -275,7 +347,8 @@ export class HubControl {
 
   release(holder: LeaseHolder, resumeAgent: boolean): boolean {
     const peer = this.#peers.get(holder.deviceId);
-    if (resumeAgent && !this.#android.has(holder.deviceId) && peer?.pauseAck !== holder.leaseId) {
+    const localControllable = this.#android.has(holder.deviceId) || this.#iosKvm.has(holder.deviceId);
+    if (resumeAgent && !localControllable && peer?.pauseAck !== holder.leaseId) {
       return false;
     }
     if (!this.sessions.releaseTakeover(holder)) {
@@ -418,6 +491,9 @@ export class HubControl {
     }
     for (const deviceId of this.#android.keys()) {
       this.detachAndroid(deviceId);
+    }
+    for (const deviceId of this.#iosKvm.keys()) {
+      this.detachIosKvm(deviceId);
     }
     for (const deviceId of this.#localPreviews.keys()) this.sessions.transitionState(deviceId, 'OFFLINE');
     this.#localPreviews.clear();
@@ -824,7 +900,7 @@ export class HubControl {
         this.#applySessionState(peer, leaseId);
       }
     }
-    const mobile = this.#android.get(deviceId);
+    const mobile = this.#android.get(deviceId) ?? this.#iosKvm.get(deviceId);
     if (mobile) {
       this.#queueInput(mobile, () => mobile.driver.cancelPointer());
       if (cause !== 'released') this.#emitDevice(deviceId);
@@ -840,12 +916,14 @@ export class HubControl {
   #forwardInput(operatorId: string, message: ConsoleToHubMessage): void {
     const peer = this.#peers.get(message.deviceId);
     const android = this.#android.get(message.deviceId);
-    const lane = peer ?? android;
+    const iosKvm = this.#iosKvm.get(message.deviceId);
+    const lane = peer ?? android ?? iosKvm;
     if (!lane || (peer && peer.pauseAck !== message.leaseId)) return;
     this.#queueInput(lane, async () => {
       await this.sessions.runHumanCommand({ deviceId: message.deviceId, leaseId: message.leaseId, operatorId }, async () => {
         if (peer) this.#send(peer.socket, { type: 'HUMAN_INPUT_EVENT', leaseId: message.leaseId, event: message.event });
-        else if (this.#android.get(message.deviceId) === android) await android?.driver.operatorInput(message.event);
+        else if (this.#android.get(message.deviceId) === android && android) await android.driver.operatorInput(message.event);
+        else if (this.#iosKvm.get(message.deviceId) === iosKvm && iosKvm) await iosKvm.driver.operatorInput(message.event);
       });
     });
   }

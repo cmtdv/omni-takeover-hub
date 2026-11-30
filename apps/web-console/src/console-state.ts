@@ -34,6 +34,15 @@ export function sortDevices(devices: DeviceDescriptor[]): DeviceDescriptor[] {
   return [...devices].sort((a, b) => priorities[a.state] - priorities[b.state] || a.name.localeCompare(b.name, 'zh-CN'));
 }
 
+export function listCompanionCandidates(devices: DeviceDescriptor[], primaryDeviceId: string): DeviceDescriptor[] {
+  const isPhone = (kind: DeviceDescriptor['kind']) => kind === 'android-phone' || kind === 'ios-phone';
+  return devices
+    .filter((device) => device.deviceId !== primaryDeviceId && device.state !== 'OFFLINE')
+    .sort((a, b) => Number(isPhone(b.kind)) - Number(isPhone(a.kind)) ||
+      priorities[a.state] - priorities[b.state] ||
+      a.name.localeCompare(b.name, 'zh-CN'));
+}
+
 export interface Viewport { width: number; height: number }
 
 export function contain(container: Viewport, viewport: Viewport) {

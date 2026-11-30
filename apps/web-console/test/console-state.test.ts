@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { DeviceDescriptor, TakeoverLease } from '@omni-hub/shared-types';
-import { reduceLeases, sortDevices, toViewportPoint } from '../src/console-state';
+import { listCompanionCandidates, reduceLeases, sortDevices, toViewportPoint } from '../src/console-state';
 
 function tile(state: DeviceDescriptor['state'], name = state): DeviceDescriptor {
   return {
@@ -42,4 +42,15 @@ it('enables only acknowledged leases and ignores an end event for an earlier lea
   expect(reduceLeases(ready, { type: 'ended', deviceId: lease.deviceId, leaseId: 'old' })).toBe(ready);
   expect(reduceLeases(ready, { type: 'ended', deviceId: lease.deviceId, leaseId: lease.leaseId })).toEqual({});
   expect(reduceLeases(ready, { type: 'disconnected' })).toEqual({});
+});
+
+it('lists online companion viewports prioritizing phones and excluding primary/offline devices', () => {
+  const devices: DeviceDescriptor[] = [
+    { ...tile('HUMAN_TAKEOVER', 'primary-browser'), deviceId: 'b1', kind: 'cloud-browser' },
+    { ...tile('OFFLINE', 'offline-phone'), deviceId: 'p0', kind: 'ios-phone' },
+    { ...tile('AGENT_ACTIVE', 'other-browser'), deviceId: 'b2', kind: 'cloud-browser' },
+    { ...tile('PREVIEW_ONLY', 'airplay-iphone'), deviceId: 'p1', kind: 'ios-phone' },
+    { ...tile('AGENT_ACTIVE', 'pixel-android'), deviceId: 'p2', kind: 'android-phone' },
+  ];
+  expect(listCompanionCandidates(devices, 'b1').map((d) => d.deviceId)).toEqual(['p2', 'p1', 'b2']);
 });

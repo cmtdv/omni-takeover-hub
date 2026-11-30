@@ -1,13 +1,25 @@
-# ESP32-S3 Composite BLE HID Firmware (Anti-Risk Agentless iOS Control)
+# ESP32-S3 Standard BLE HID KVM Firmware
 
-This directory holds the ESP32-S3 firmware specification and implementation (`TASK-09`) corresponding to the TypeScript protocol contract in `packages/shared-types/src/ios-esp32-hid.ts`.
+Standard USB-to-Bluetooth Low Energy composite HID KVM firmware (`TASK-09`) matching `packages/shared-types/src/ios-esp32-hid.ts`.
 
-## Design Goals
+## Overview
 
-1. **Zero iOS Agent / Zero Re-Signing**: Controls physical iPhones via standard Bluetooth Low Energy HID (**BLE Keyboard + Absolute Digitizer/Pointer** with iOS AssistiveTouch enabled).
-2. **USB CDC High-Speed Bridge**: Connects to the Windows 11 Hub Host via USB Serial (`921600` baud), parsing newline-delimited JSON `Esp32HidCommand` messages and returning `Esp32HidAck` responses.
-3. **Anti-Fraud Humanization**:
-   - Cubic-bezier trajectory interpolation for swipes (`BEZIER_SWIPE`)
-   - Sub-pixel coordinate micro-jitter on taps (`ABS_TAP`)
-   - Randomized inter-keystroke delay during `KEY_TYPE`
-   - Strict non-echoing of `sensitive: true` payloads over debug UART
+1. **Standard Hardware KVM**: Exposes a standard BLE Keyboard (`Report ID 1`) and `[0..10000]` Absolute Pointer (`Report ID 2`) to an operator-owned iPhone (with iOS **Settings -> Accessibility -> Touch -> AssistiveTouch** enabled).
+2. **USB CDC Serial Control**: Listens on USB Serial (`921600` baud) for newline-delimited JSON `Esp32HidCommand` frames from the Windows 11 Hub Host and replies with `Esp32HidAck` frames.
+3. **Zero Input Logging**: Keystrokes and text payloads are never echoed back to serial or UART logs.
+
+## Building & Flashing (PlatformIO)
+
+```powershell
+cd firmware/esp32-s3-ble-hid
+pio run -t upload
+```
+
+## Pairing & Host Verification on Windows 11
+
+1. Pair the iPhone via Bluetooth to **`OmniHub-BLE-KVM`** and enable **AssistiveTouch**.
+2. Run the host verification script from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\check-ios-esp32-kvm.ps1 -ComPort COM5
+```

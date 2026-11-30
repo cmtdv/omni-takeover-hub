@@ -9,6 +9,7 @@ import {
   type WindowsVaultProtectorMode,
 } from '@omni-hub/dpapi-vault';
 import { AndroidDiscovery } from './bridges/android/discovery.js';
+import { assertValidComPort, IosEsp32KvmDriver, openWindowsComTransport } from './bridges/ios-kvm/esp32-kvm-driver.js';
 import { airplayInput, startLocalPreview, uvcArguments } from './bridges/ios-preview/local-preview.js';
 import { HubDatabase } from './db/index.js';
 import { createHubServer } from './gateway/server.js';
@@ -44,6 +45,19 @@ const uvcPreviewConfig = previewConfig.extend({
   deviceNumber: z.number().int().min(0).max(99).default(0),
 });
 const airplayPreviewConfig = previewConfig.extend({ rtpPort: z.number().int().min(1024).max(65_534) });
+const iosKvmConfig = previewConfig.extend({
+  comPort: z.string().min(4).max(8),
+  baudRate: z.number().int().default(921_600),
+  agentName: identifier.optional(),
+  videoSource: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('uxplay-airplay'), rtpPort: z.number().int().min(1024).max(65_534) }),
+    z.object({
+      kind: z.literal('uvc-capture-card'),
+      captureDevice: z.string().min(1).max(256),
+      deviceNumber: z.number().int().min(0).max(99).default(0),
+    }),
+  ]),
+});
 
 async function main(): Promise<void> {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -59,14 +73,29 @@ async function main(): Promise<void> {
   const uvc = process.env.HUB_UVC_PREVIEW_JSON ? uvcPreviewConfig.parse(JSON.parse(process.env.HUB_UVC_PREVIEW_JSON)) : undefined;
   const airplay = process.env.HUB_AIRPLAY_PREVIEW_JSON
     ? airplayPreviewConfig.parse(JSON.parse(process.env.HUB_AIRPLAY_PREVIEW_JSON)) : undefined;
+  const iosKvm = process.env.HUB_IOS_KVM_JSON
+    ? iosKvmConfig.parse(JSON.parse(process.env.HUB_IOS_KVM_JSON)) : undefined;
   if (uvc) {
     if (process.platform !== 'win32') throw new Error('UVC preview requires Windows DirectShow');
     uvcArguments(uvc);
   }
   if (airplay) airplayInput(airplay);
+  if (iosKvm) {
+    if (process.platform !== 'win32') throw new Error('iOS ESP32 KVM COM transport requires Windows');
+    assertValidComPort(iosKvm.comPort, iosKvm.baudRate);
+    if (iosKvm.videoSource.kind === 'uvc-capture-card') {
+      uvcArguments({ ...iosKvm.videoSource, width: iosKvm.width, height: iosKvm.height });
+    } else {
+      airplayInput({ rtpPort: iosKvm.videoSource.rtpPort, width: iosKvm.width, height: iosKvm.height });
+    }
+  }
   const previews = [uvc, airplay].filter((preview) => preview !== undefined);
-  const devices = [...access.sidecars.map(({ deviceId }) => deviceId), ...(android?.bindings.map(({ deviceId }) => deviceId) ?? []),
-    ...previews.map(({ deviceId }) => deviceId)];
+  const devices = [
+    ...access.sidecars.map(({ deviceId }) => deviceId),
+    ...(android?.bindings.map(({ deviceId }) => deviceId) ?? []),
+    ...previews.map(({ deviceId }) => deviceId),
+    ...(iosKvm ? [iosKvm.deviceId] : []),
+  ];
   if (new Set(devices).size !== devices.length ||
       (android && new Set(android.bindings.map(({ serial }) => serial)).size !== android.bindings.length)) {
     throw new Error('Device bindings must be unique');
@@ -145,19 +174,48 @@ async function main(): Promise<void> {
       ...android, scrcpyServerPath: resolve(root, android.scrcpyServerPath),
       adbPath: process.env.ADB_PATH ?? 'adb', ffmpegPath: process.env.FFMPEG_PATH ?? 'ffmpeg',
     }, (binding, driver, lost) => control.attachAndroid(binding, driver, lost), (deviceId) => control.detachAndroid(deviceId));
+    const iosKvmDriver = iosKvm
+      ? new IosEsp32KvmDriver(
+          iosKvm.deviceId,
+          { width: iosKvm.width, height: iosKvm.height },
+          () => openWindowsComTransport(iosKvm.comPort, iosKvm.baudRate),
+        )
+      : undefined;
     const stopPreviews: Array<() => Promise<void>> = [];
     app.addHook('onClose', async () => {
       await Promise.all(stopPreviews.map((stop) => stop()));
+      await iosKvmDriver?.disconnect();
       await discovery?.close();
     });
     try {
       await discovery?.start();
+      await iosKvmDriver?.connect();
       await app.listen({ host, port });
       for (const preview of previews) {
         const destination = control.attachLocalPreview({
           ...preview, transport: 'rtpPort' in preview ? 'airplay-uxplay' : 'uvc-capture',
         });
         stopPreviews.push(startLocalPreview(process.env.FFMPEG_PATH ?? 'ffmpeg', preview, destination.publish, destination.offline));
+      }
+      if (iosKvm && iosKvmDriver) {
+        const transport = iosKvm.videoSource.kind === 'uxplay-airplay' ? 'airplay-uxplay' : 'uvc-capture';
+        const destination = control.attachIosKvm({
+          deviceId: iosKvm.deviceId,
+          name: iosKvm.name,
+          width: iosKvm.width,
+          height: iosKvm.height,
+          transport,
+          agentName: iosKvm.agentName,
+        }, iosKvmDriver);
+        const videoSource = iosKvm.videoSource.kind === 'uxplay-airplay'
+          ? { rtpPort: iosKvm.videoSource.rtpPort, width: iosKvm.width, height: iosKvm.height }
+          : {
+              captureDevice: iosKvm.videoSource.captureDevice,
+              deviceNumber: iosKvm.videoSource.deviceNumber,
+              width: iosKvm.width,
+              height: iosKvm.height,
+            };
+        stopPreviews.push(startLocalPreview(process.env.FFMPEG_PATH ?? 'ffmpeg', videoSource, destination.publish, destination.offline));
       }
     } catch (error) {
       await app.close().catch(() => {});
