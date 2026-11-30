@@ -149,6 +149,39 @@ export class HubDatabase {
     `).run(ruleId).changes > 0);
   }
 
+  recentAuthFailureAt(deviceId: string, target: string): number | undefined {
+    return suppressSqlDetails(() => this.#database.prepare(`
+      SELECT failed_at_ms FROM recent_auth_failures WHERE device_id = ? AND target_identifier = ?
+    `).get(deviceId, target)?.failed_at_ms as number | undefined);
+  }
+
+  saveAuthFailure(deviceId: string, target: string, timestamp: number): void {
+    suppressSqlDetails(() => this.#database.prepare(`
+      INSERT INTO recent_auth_failures (device_id, target_identifier, failed_at_ms) VALUES (?, ?, ?)
+      ON CONFLICT (device_id, target_identifier) DO UPDATE SET failed_at_ms = excluded.failed_at_ms
+    `).run(deviceId, target, timestamp));
+  }
+
+  clearAuthFailure(deviceId: string, target: string): boolean {
+    return suppressSqlDetails(() => this.#database.prepare(`
+      DELETE FROM recent_auth_failures WHERE device_id = ? AND target_identifier = ?
+    `).run(deviceId, target).changes > 0);
+  }
+
+  saveCircuitTrip(event: InterventionEvent): void {
+    suppressSqlDetails(() => {
+      this.#database.exec('BEGIN IMMEDIATE');
+      try {
+        this.saveIntervention(event);
+        this.clearAuthFailure(event.deviceId, event.targetIdentifier);
+        this.#database.exec('COMMIT');
+      } catch (error) {
+        this.#database.exec('ROLLBACK');
+        throw error;
+      }
+    });
+  }
+
   saveIntervention(event: Omit<InterventionEvent, 'message'>): void {
     suppressSqlDetails(() => this.#database.prepare(`
       INSERT INTO intervention_events VALUES (?, ?, ?, ?, ?, ?, ?)

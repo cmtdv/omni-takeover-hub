@@ -11,6 +11,7 @@ import type { ConnectedAndroid } from '../bridges/android/discovery.js';
 import type { AndroidLoginObservation } from '../bridges/android/ui-automator.js';
 import type { HubDatabase } from '../db/index.js';
 import { AutofillPolicyEngine } from '../policy/autofill-policy-engine.js';
+import { CircuitBreaker } from '../policy/circuit-breaker.js';
 import { SessionRegistry } from '../sessions/session-registry.js';
 import type { LeaseEndCause, LeaseHolder } from '../sessions/takeover-lease-manager.js';
 import type { Principal } from './access.js';
@@ -78,7 +79,7 @@ export class HubControl {
 
   constructor(readonly db: HubDatabase, readonly credentials: HubCredentialSource) {
     this.sessions = new SessionRegistry(db, (lease, cause) => this.#leaseEnded(lease, cause));
-    this.#policy = new AutofillPolicyEngine(() => db.listPolicies());
+    this.#policy = new AutofillPolicyEngine(() => db.listPolicies(), new CircuitBreaker(Date.now, db));
     for (const event of db.listInterventions()) {
       if (event.reason === 'circuit_breaker_tripped' && !event.resolvedAt) {
         this.#policy.circuitBreaker.restoreTrip(event.deviceId, event.targetIdentifier, Date.parse(event.createdAt));
@@ -474,11 +475,9 @@ export class HubControl {
         // A failed transport or unverified result counts as a failed attempt.
       }
       if (this.#android.get(deviceId) !== peer) return;
-      this.#audit(deviceId, 'autofill', leftLogin ? 'succeeded' : 'failed');
-      const event = this.#policy.circuitBreaker.recordOutcome(
+      this.#recordAuthOutcome(
         deviceId, state.appId, leftLogin ? 'left_login' : 'still_in_login', decision.rule.maxConsecutiveFailures,
       );
-      if (event) this.#tripDevice(event);
     }).finally(() => this.#emitDevice(deviceId));
   }
 
@@ -634,13 +633,7 @@ export class HubControl {
       if (outcome === 'disconnected') {
         return;
       }
-      this.#audit(deviceId, 'autofill', outcome === 'left_login' ? 'succeeded' : 'failed');
-      const intervention = this.#policy.circuitBreaker.recordOutcome(
-        deviceId, origin, outcome, currentPolicy.rule.maxConsecutiveFailures,
-      );
-      if (intervention) {
-        this.#tripDevice(intervention);
-      }
+      this.#recordAuthOutcome(deviceId, origin, outcome, currentPolicy.rule.maxConsecutiveFailures);
     }).catch(() => {
       if (this.#peers.get(deviceId) === peer && peer.form) {
         try {
@@ -701,11 +694,21 @@ export class HubControl {
     this.#escalateDevice(peer.principal.deviceId, targetIdentifier, reason);
   }
 
-  #tripDevice(event: InterventionEvent): void {
-    this.db.saveIntervention(event);
-    this.sessions.transitionState(event.deviceId, 'CIRCUIT_BROKEN');
-    this.#broadcast({ type: 'INTERVENTION', event });
-    this.#publishState(event.deviceId);
+  #recordAuthOutcome(deviceId: string, targetIdentifier: string, outcome: Exclude<Outcome, 'disconnected'>, limit: number): void {
+    try {
+      const event = this.#policy.circuitBreaker.recordOutcome(deviceId, targetIdentifier, outcome, limit);
+      if (event) {
+        this.sessions.transitionState(deviceId, 'CIRCUIT_BROKEN');
+        this.#broadcast({ type: 'INTERVENTION', event });
+        this.#publishState(deviceId);
+      }
+      this.#audit(deviceId, 'autofill', outcome === 'left_login' ? 'succeeded' : 'failed');
+    } catch {
+      if (this.sessions.getDevice(deviceId)?.state === 'AUTOFILL_IN_FLIGHT') {
+        this.sessions.transitionState(deviceId, 'NEED_HUMAN_TAKEOVER');
+        this.#publishState(deviceId);
+      }
+    }
   }
 
   #escalateDevice(deviceId: string, targetIdentifier: string, reason: 'unknown_credential' | 'agent_requested'): void {

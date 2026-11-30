@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -52,9 +55,15 @@ async function connect<T>(url: string, token: string): Promise<{ ws: WebSocket; 
   return { ws, messages };
 }
 
-async function setup(allowed: boolean) {
-  const db = new HubDatabase(':memory:');
-  cleanup.push(() => db.close());
+async function setup(allowed: boolean, databaseFile = ':memory:', paused = false) {
+  const db = new HubDatabase(databaseFile);
+  let dbClosed = false;
+  const closeDb = () => {
+    if (dbClosed) return;
+    dbClosed = true;
+    db.close();
+  };
+  cleanup.push(closeDb);
   if (allowed) {
     db.saveCredentialMetadata({
       credentialId: secret.credentialId, source: '1password-service-account', label: 'Fixture',
@@ -76,7 +85,9 @@ async function setup(allowed: boolean) {
     },
   });
   const base = await app.listen({ host: '127.0.0.1', port: 0 });
-  cleanup.push(() => app.close());
+  let serverClosing: Promise<void> | undefined;
+  const closeServer = () => serverClosing ??= app.close();
+  cleanup.push(closeServer);
   const wsBase = base.replace('http:', 'ws:');
   const local = await connect<HubToConsoleMessage>(`${wsBase}/ws/console`, operatorToken);
   const sidecar = await connect<HubToSidecarMessage>(`${wsBase}/ws/sidecar`, deviceToken);
@@ -87,7 +98,7 @@ async function setup(allowed: boolean) {
     viewport: { width: 800, height: 600 }, publicKeySpkiBase64: keys.publicKeySpkiBase64,
   } as const;
   send(register);
-  await waitFor(() => sidecar.messages.find((message) => message.type === 'SET_AGENT_PAUSE' && !message.paused));
+  await waitFor(() => sidecar.messages.find((message) => message.type === 'SET_AGENT_PAUSE' && message.paused === paused));
   const form = (formToken: string, verifiedTopLevelOrigin = origin) => send({
     type: 'LOGIN_FORM_DETECTED', deviceId, formToken, verifiedTopLevelOrigin,
     pageUrl: verifiedTopLevelOrigin, fields: [
@@ -100,7 +111,11 @@ async function setup(allowed: boolean) {
   const post = async (path: string, body: unknown, auth = operatorToken) => app.inject({
     method: 'POST', url: path, headers: { authorization: `Bearer ${auth}` }, payload: body as object,
   });
-  return { app, db, control, base, wsBase, local, sidecar, resolve, keys, send, form, nextEnvelope, post };
+  const close = async () => {
+    await closeServer();
+    closeDb();
+  };
+  return { app, db, control, base, wsBase, local, sidecar, resolve, keys, send, form, nextEnvelope, post, close };
 }
 
 it('delivers encrypted credentials after a policy match and strips all frames during the mask', async () => {
@@ -185,6 +200,49 @@ it('trips and persists an intervention after attempts repeatedly stay in the ver
   expect(hub.resolve).toHaveBeenCalledTimes(2);
   expect((await hub.post(`/api/devices/${deviceId}/circuit/reset`, { targetIdentifier: origin })).statusCode).toBe(200);
   expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
+});
+
+it('counts a failure from before a Hub restart and restores the resulting open circuit', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'omni-circuit-restart-'));
+  const file = join(folder, 'metadata.sqlite');
+  cleanup.push(() => {
+    rmSync(file, { force: true });
+    rmdirSync(folder);
+  });
+  const first = await setup(true, file);
+  first.form('first-boot-form');
+  const firstRequest = await first.nextEnvelope();
+  first.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: firstRequest.requestId, success: false });
+  await waitFor(() => first.db.listAudit().find((audit) => audit.outcome === 'failed'));
+  expect(first.db.listInterventions()).toEqual([]);
+  await first.close();
+
+  const second = await setup(false, file);
+  second.form('second-boot-form');
+  const secondRequest = await second.nextEnvelope();
+  second.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: secondRequest.requestId, success: false });
+  const event = await waitFor(() => second.local.messages.find((message) => message.type === 'INTERVENTION'));
+  expect(event).toMatchObject({ event: { reason: 'circuit_breaker_tripped', targetIdentifier: origin } });
+  expect(second.resolve).toHaveBeenCalledTimes(1);
+  expect(second.db.recentAuthFailureAt(deviceId, origin)).toBeUndefined();
+  await second.close();
+  expect(readFileSync(file).includes(Buffer.from(secret.password))).toBe(false);
+
+  const third = await setup(false, file, true);
+  expect(third.control.sessions.getDevice(deviceId)?.state).toBe('CIRCUIT_BROKEN');
+  expect((await third.post(`/api/devices/${deviceId}/circuit/reset`, { targetIdentifier: origin })).statusCode).toBe(200);
+  expect(third.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
+});
+
+it('pauses the device when a failed authentication attempt cannot be recorded', async () => {
+  const hub = await setup(true);
+  vi.spyOn(hub.db, 'saveAuthFailure').mockImplementationOnce(() => { throw new Error('Fixture storage failure'); });
+  hub.form('storage-error-form');
+  const request = await hub.nextEnvelope();
+  hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: request.requestId, success: false });
+  await waitFor(() => hub.sidecar.messages.find((message) => message.type === 'SET_AGENT_PAUSE' && message.paused));
+  expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
+  expect(hub.resolve).toHaveBeenCalledTimes(1);
 });
 
 it('enforces role separation and single-use origin-bound browser tickets', async () => {

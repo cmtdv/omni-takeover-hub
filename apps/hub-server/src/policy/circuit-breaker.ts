@@ -10,13 +10,23 @@ interface BreakerEntry {
   tripped: boolean;
 }
 
+interface CircuitFailureStore {
+  recentAuthFailureAt(deviceId: string, target: string): number | undefined;
+  saveAuthFailure(deviceId: string, target: string, timestamp: number): void;
+  clearAuthFailure(deviceId: string, target: string): boolean;
+  saveCircuitTrip(event: InterventionEvent): void;
+}
+
 export class CircuitBreaker {
   readonly #entries = new Map<string, Map<string, BreakerEntry>>();
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly store?: CircuitFailureStore,
+  ) {}
 
   status(deviceId: string, target: string): CircuitBreakerStatus {
-    const entry = this.#entries.get(deviceId)?.get(target);
+    const entry = this.#entry(deviceId, target);
     const status: CircuitBreakerStatus = {
       key: `${deviceId}::${target}`,
       consecutiveFailures: 0,
@@ -45,7 +55,7 @@ export class CircuitBreaker {
     configuredLimit = maximumFailures,
   ): InterventionEvent | null {
     let targets = this.#entries.get(deviceId);
-    const existing = targets?.get(target);
+    const existing = this.#entry(deviceId, target);
     if (existing?.tripped) {
       return null;
     }
@@ -61,12 +71,7 @@ export class CircuitBreaker {
       ? Math.min(maximumFailures, configuredLimit)
       : maximumFailures;
     const tripped = failures.length >= limit;
-    if (!targets) {
-      targets = new Map();
-      this.#entries.set(deviceId, targets);
-    }
-    targets.set(target, { failures, tripped });
-    return tripped ? {
+    const event: InterventionEvent | null = tripped ? {
       eventId: randomUUID(),
       deviceId,
       severity: 'critical',
@@ -75,12 +80,24 @@ export class CircuitBreaker {
       message: trippedMessage,
       createdAt: new Date(now).toISOString(),
     } : null;
+    if (event) {
+      this.store?.saveCircuitTrip(event);
+    } else {
+      this.store?.saveAuthFailure(deviceId, target, now);
+    }
+    if (!targets) {
+      targets = new Map();
+      this.#entries.set(deviceId, targets);
+    }
+    targets.set(target, { failures, tripped });
+    return event;
   }
 
   reset(deviceId: string, target: string): boolean {
+    const cleared = this.store?.clearAuthFailure(deviceId, target) ?? false;
     const targets = this.#entries.get(deviceId);
     if (!targets?.delete(target)) {
-      return false;
+      return cleared;
     }
     if (!targets.size) {
       this.#entries.delete(deviceId);
@@ -92,5 +109,12 @@ export class CircuitBreaker {
     const targets = this.#entries.get(deviceId) ?? new Map();
     this.#entries.set(deviceId, targets);
     targets.set(target, { failures: [timestamp, timestamp], tripped: true });
+  }
+
+  #entry(deviceId: string, target: string): BreakerEntry | undefined {
+    const entry = this.#entries.get(deviceId)?.get(target);
+    if (entry) return entry;
+    const timestamp = this.store?.recentAuthFailureAt(deviceId, target);
+    return timestamp === undefined ? undefined : { failures: [timestamp], tripped: false };
   }
 }

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { AutofillPolicyRule, CredentialMetadata, DeviceDescriptor, InterventionEvent } from '@omni-hub/shared-types';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { HubDatabase, type AuditEntry } from '../src/db/index.js';
+import { CircuitBreaker } from '../src/policy/circuit-breaker.js';
 import { SessionRegistry } from '../src/sessions/session-registry.js';
 
 const timestamp = '2026-01-01T00:00:00.000Z';
@@ -112,7 +113,8 @@ describe('HubDatabase', () => {
       expect(reader.prepare('PRAGMA table_info(audit_logs)').all().map((column) => column.name)).toEqual([
         'audit_id', 'device_id', 'action', 'outcome', 'created_at',
       ]);
-      for (const table of ['devices', 'credential_metadata', 'autofill_policies', 'intervention_events', 'audit_logs']) {
+      const tables = ['devices', 'credential_metadata', 'autofill_policies', 'intervention_events', 'recent_auth_failures', 'audit_logs'];
+      for (const table of tables) {
         const columns = reader.prepare(`PRAGMA table_info(${table})`).all();
         expect(columns.length).toBeGreaterThan(0);
         expect(columns.map((column) => column.name).join(',')).not.toMatch(/password|token|secret|otp_auth|totp_code|totp_seed/i);
@@ -123,6 +125,26 @@ describe('HubDatabase', () => {
     expect(JSON.stringify(store.listAudit())).not.toContain(sample);
     expect(JSON.stringify(store.listCredentialMetadata())).not.toContain(sample);
     expect(readFileSync(filePath).includes(Buffer.from(sample))).toBe(false);
+  });
+
+  it('expires persisted failures after ten minutes and clears them after a verified departure', () => {
+    const { deviceId } = device;
+    const { targetIdentifier } = rule;
+    let now = Date.parse(timestamp);
+    store.saveDevice(device);
+    const breaker = new CircuitBreaker(() => now, store);
+    breaker.recordOutcome(deviceId, targetIdentifier, 'still_in_login');
+    store.close();
+    store = new HubDatabase(filePath);
+
+    now += 600_001;
+    const restored = new CircuitBreaker(() => now, store);
+    expect(restored.recordOutcome(deviceId, targetIdentifier, 'still_in_login')).toBeNull();
+    expect(store.recentAuthFailureAt(deviceId, targetIdentifier)).toBe(now);
+    const afterDeparture = new CircuitBreaker(() => now, store);
+    afterDeparture.recordOutcome(deviceId, targetIdentifier, 'left_login');
+    expect(store.recentAuthFailureAt(deviceId, targetIdentifier)).toBeUndefined();
+    expect(afterDeparture.status(deviceId, targetIdentifier)).toMatchObject({ tripped: false, consecutiveFailures: 0 });
   });
 
   it('uses fixed errors for invalid SQL values and enforces metadata references', () => {

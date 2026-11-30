@@ -48,6 +48,13 @@ export const schema = `
     resolved_at TEXT
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS recent_auth_failures (
+    device_id TEXT NOT NULL REFERENCES devices(device_id),
+    target_identifier TEXT NOT NULL,
+    failed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (device_id, target_identifier)
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS audit_logs (
     audit_id INTEGER PRIMARY KEY,
     device_id TEXT NOT NULL REFERENCES devices(device_id),
