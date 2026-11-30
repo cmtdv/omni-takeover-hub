@@ -1,11 +1,11 @@
 import type { CredentialMetadata, VaultSecretPayload } from '@omni-hub/shared-types';
 
-/**
- * Stub interface for TASK-02:
- * Windows 11 DPAPI hardware-bound vault & Apple Passwords CSV offline importer.
- */
+/** Local Windows DPAPI store. Secret lookup is for the in-process vault consumer only. */
 export interface DpapiVaultStore {
   listMetadata(): Promise<CredentialMetadata[]>;
   importApplePasswordsCsv(csvFilePath: string, shredAfterImport?: boolean): Promise<number>;
   resolveSecret(credentialId: string): Promise<VaultSecretPayload | null>;
 }
+
+export { EncryptedDpapiVaultStore } from './store.js';
+export { WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';

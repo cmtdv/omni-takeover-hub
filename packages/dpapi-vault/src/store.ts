@@ -1,0 +1,198 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, open, rename, unlink } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import type { CredentialMetadata, VaultSecretPayload } from '@omni-hub/shared-types';
+import { normalizeWebOrigins, parseApplePasswordsCsv, type AppleCredential } from './apple-csv.js';
+import { withAppleCsv } from './import-file.js';
+import type { DpapiVaultStore } from './index.js';
+import { captureConfirmedClipboard } from './operator-clipboard.js';
+import { maxVaultBytes, WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';
+
+interface StoredCredential extends AppleCredential {
+  credentialId: string;
+  updatedAt: string;
+}
+
+function errno(error: unknown, code: string): boolean {
+  return error instanceof Error && (error as NodeJS.ErrnoException).code === code;
+}
+
+export class EncryptedDpapiVaultStore implements DpapiVaultStore {
+  readonly #path: string;
+  readonly #header: Buffer;
+
+  constructor(filePath: string, private readonly protector: VaultProtector = new WindowsDpapiProtector()) {
+    this.#path = resolve(filePath);
+    this.#header = Buffer.from(`omni-vault/1/${protector.format}\0`);
+  }
+
+  async listMetadata(): Promise<CredentialMetadata[]> {
+    const records = await this.#read();
+    return records.map((record) => ({
+      credentialId: record.credentialId,
+      source: 'apple-passwords-dpapi',
+      label: record.label,
+      allowedOrigins: record.origins,
+      allowedAppIds: [],
+      usernameHint: record.username ? '***' : '',
+      hasTotp: record.otpAuth !== undefined,
+      updatedAt: record.updatedAt,
+    }));
+  }
+
+  async resolveSecret(credentialId: string): Promise<VaultSecretPayload | null> {
+    const record = (await this.#read()).find((item) => item.credentialId === credentialId);
+    return record ? { credentialId, username: record.username, password: record.password } : null;
+  }
+
+  async importApplePasswordsCsv(csvFilePath: string, shredAfterImport = false): Promise<number> {
+    if (resolve(csvFilePath).toLowerCase() === this.#path.toLowerCase()) {
+      throw new Error('Apple Passwords CSV and vault paths must differ');
+    }
+    return this.#withWriteLock(() => withAppleCsv(csvFilePath, shredAfterImport, async (csv) => {
+      const imported = parseApplePasswordsCsv(csv);
+      if (imported.length > 0) {
+        await this.#saveCredentials(imported);
+      }
+      return imported.length;
+    }));
+  }
+
+  /** Start only from a local operator action. Returns no clipboard content. */
+  async importOperatorClipboard(input: { url: string; username: string; label?: string }): Promise<void> {
+    if (this.protector.format !== 'windows-dpapi-current-user') {
+      throw new Error('Operator clipboard import requires Windows current-user DPAPI');
+    }
+    const origins = normalizeWebOrigins(input.url);
+    if (origins.length !== 1) {
+      throw new Error('Operator clipboard import requires one origin');
+    }
+    await this.#withWriteLock(async () => {
+      const encrypted = await captureConfirmedClipboard(origins[0]);
+      const plain = await this.protector.unprotect(encrypted);
+      try {
+        const password = new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true }).decode(plain);
+        await this.#saveCredentials([{
+          origins,
+          label: input.label || origins[0],
+          username: input.username,
+          password,
+        }], true);
+      } catch {
+        throw new Error('Confirmed clipboard credential could not be imported');
+      } finally {
+        plain.fill(0);
+      }
+    });
+  }
+
+  async #saveCredentials(credentials: AppleCredential[], keepExistingOtp = false): Promise<void> {
+    const records = await this.#read();
+    const keyOf = (record: AppleCredential) => JSON.stringify([record.origins, record.username]);
+    const byKey = new Map(records.map((record) => [keyOf(record), record]));
+    const updatedAt = new Date().toISOString();
+    for (const record of credentials) {
+      const key = keyOf(record);
+      const previous = byKey.get(key);
+      byKey.set(key, {
+        ...record,
+        otpAuth: keepExistingOtp ? previous?.otpAuth : record.otpAuth,
+        credentialId: previous?.credentialId ?? randomUUID(),
+        updatedAt,
+      });
+    }
+    await this.#write(Array.from(byKey.values()));
+  }
+
+  async #withWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+    const lockPath = `${this.#path}.lock.dpapi`;
+    try {
+      await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
+    } catch {
+      throw new Error('Encrypted vault could not be opened for writing');
+    }
+    const deadline = performance.now() + 5_000;
+    while (true) {
+      const lock = await open(lockPath, 'wx', 0o600).catch((error: unknown) => {
+        if (errno(error, 'EEXIST')) {
+          return null;
+        }
+        throw new Error('Encrypted vault could not be opened for writing');
+      });
+      if (lock) {
+        try {
+          return await operation();
+        } finally {
+          await lock.close();
+          await unlink(lockPath).catch(() => { throw new Error('Encrypted vault write lock could not be removed'); });
+        }
+      }
+      if (performance.now() >= deadline) {
+        throw new Error('Encrypted vault is locked for writing');
+      }
+      await setTimeout(50);
+    }
+  }
+
+  async #read(): Promise<StoredCredential[]> {
+    const file = await open(this.#path, 'r').catch((error: unknown) => {
+      if (errno(error, 'ENOENT')) {
+        return null;
+      }
+      throw new Error('Encrypted vault could not be read');
+    });
+    if (!file) {
+      return [];
+    }
+
+    let plaintext: Buffer | undefined;
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size <= this.#header.length || stat.size > maxVaultBytes) {
+        throw new Error();
+      }
+      const data = Buffer.alloc(stat.size);
+      const { bytesRead } = await file.read(data, { position: 0, length: data.length });
+      if (bytesRead !== data.length || !data.subarray(0, this.#header.length).equals(this.#header)) {
+        throw new Error();
+      }
+      plaintext = await this.protector.unprotect(data.subarray(this.#header.length));
+      return JSON.parse(plaintext.toString('utf8')) as StoredCredential[];
+    } catch {
+      throw new Error('Encrypted vault could not be read');
+    } finally {
+      plaintext?.fill(0);
+      await file.close();
+    }
+  }
+
+  async #write(records: StoredCredential[]): Promise<void> {
+    const plain = Buffer.from(JSON.stringify(records), 'utf8');
+    const tempPath = `${this.#path}.${randomUUID()}.tmp.dpapi`;
+    let tempCreated = false;
+    try {
+      const ciphertext = await this.protector.protect(plain);
+      if (!ciphertext.length || ciphertext.length + this.#header.length > maxVaultBytes) {
+        throw new Error();
+      }
+      const file = await open(tempPath, 'wx', 0o600);
+      tempCreated = true;
+      try {
+        await file.writeFile(Buffer.concat([this.#header, ciphertext]));
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(tempPath, this.#path);
+      tempCreated = false;
+    } catch {
+      throw new Error('Encrypted vault could not be written');
+    } finally {
+      plain.fill(0);
+      if (tempCreated) {
+        await unlink(tempPath).catch(() => {});
+      }
+    }
+  }
+}
