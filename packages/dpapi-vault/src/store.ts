@@ -25,6 +25,58 @@ function vaultHeader(format: VaultProtector['format']): Buffer {
   return Buffer.from(`omni-vault/1/${format}\0`);
 }
 
+export type WindowsVaultProtectorMode = 'auto' | 'tpm' | 'current-user';
+
+async function fileStartsWithHeader(filePath: string, expected: Buffer): Promise<boolean> {
+  const handle = await open(resolve(filePath), 'r').catch((error: unknown) => {
+    if (errno(error, 'ENOENT')) return null;
+    throw new Error('Encrypted vault could not be read');
+  });
+  if (!handle) return false;
+  try {
+    const buf = Buffer.alloc(expected.length);
+    const { bytesRead } = await handle.read(buf, { position: 0, length: expected.length });
+    return bytesRead === expected.length && buf.equals(expected);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Selects the strongest usable Windows DPAPI protector for the host while preventing
+ * silent downgrade of an existing TPM-bound vault file.
+ */
+export async function selectWindowsVaultProtector(
+  vaultFilePath: string,
+  mode: WindowsVaultProtectorMode = 'auto',
+  probeTpm: () => Promise<VaultProtector> = async () => {
+    const tpm = new WindowsTpmDpapiProtector();
+    const probe = await tpm.protect(Buffer.from([0]));
+    const roundTrip = await tpm.unprotect(probe);
+    roundTrip.fill(0);
+    return tpm;
+  },
+): Promise<VaultProtector> {
+  if (mode === 'tpm') {
+    return new WindowsTpmDpapiProtector();
+  }
+  const hasTpmVault = await fileStartsWithHeader(vaultFilePath, vaultHeader('windows-dpapi-current-user-tpm'));
+  if (mode === 'current-user') {
+    if (hasTpmVault) {
+      throw new Error('Existing vault is TPM-bound and cannot be opened in current-user mode');
+    }
+    return new WindowsDpapiProtector();
+  }
+  if (hasTpmVault) {
+    return new WindowsTpmDpapiProtector();
+  }
+  try {
+    return await probeTpm();
+  } catch {
+    return new WindowsDpapiProtector();
+  }
+}
+
 export class EncryptedDpapiVaultStore implements DpapiVaultStore {
   readonly #path: string;
   readonly #header: Buffer;

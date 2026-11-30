@@ -7,7 +7,7 @@ export interface DpapiVaultStore {
   resolveSecret(credentialId: string, options?: { includeTotp?: boolean; allowedOrigin?: string }): Promise<VaultSecretPayload | null>;
 }
 
-export { EncryptedDpapiVaultStore } from './store.js';
+export { EncryptedDpapiVaultStore, selectWindowsVaultProtector, type WindowsVaultProtectorMode } from './store.js';
 export { WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';
 export { WindowsTpmDpapiProtector } from './windows-tpm-dpapi.js';
 export { generateVaultTotp } from './totp.js';

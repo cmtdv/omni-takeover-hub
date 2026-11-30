@@ -2,7 +2,12 @@ import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, expect, it, vi } from 'vitest';
-import { EncryptedDpapiVaultStore, WindowsDpapiProtector, WindowsTpmDpapiProtector } from '../src/index.js';
+import {
+  EncryptedDpapiVaultStore,
+  selectWindowsVaultProtector,
+  WindowsDpapiProtector,
+  WindowsTpmDpapiProtector,
+} from '../src/index.js';
 import { runWindowsHelper } from '../src/windows-dpapi.js';
 
 const fixture = vi.hoisted(() => ({ keyName: `OmniTakeoverHarness-${crypto.randomUUID()}` }));
@@ -66,6 +71,33 @@ it.skipIf(process.platform !== 'win32')('verifies the DPAPI and RSA wrapper and 
     await expect(reopened.listMetadata()).rejects.toThrow(/^Encrypted vault could not be read$/);
   } finally {
     await rm(csv, { force: true });
+    await rm(vault, { force: true });
+    await rm(`${vault}.lock.dpapi`, { force: true });
+    await rmdir(folder);
+  }
+}, 30_000);
+
+it.skipIf(process.platform !== 'win32')('falls back to CurrentUser DPAPI in auto mode when TPM probe fails and blocks downgrading an existing TPM vault', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'omni-tpm-select-'));
+  const vault = join(folder, 'selected.dpapi');
+  try {
+    const fallback = await selectWindowsVaultProtector(vault, 'auto', async () => {
+      throw new Error('Platform Crypto Provider unavailable');
+    });
+    expect(fallback.format).toBe('windows-dpapi-current-user');
+
+    const tpmStore = new EncryptedDpapiVaultStore(vault, new WindowsTpmDpapiProtector());
+    const csv = join(folder, 'one.csv');
+    await writeFile(csv, 'Title,URL,Username,Password,OTPAuth\nOne,https://one.test,u,p,\n');
+    expect(await tpmStore.importApplePasswordsCsv(csv)).toBe(1);
+    await rm(csv, { force: true });
+
+    await expect(selectWindowsVaultProtector(vault, 'current-user')).rejects.toThrow(/TPM-bound/);
+    const preserved = await selectWindowsVaultProtector(vault, 'auto', async () => {
+      throw new Error('Should not probe when TPM header already exists');
+    });
+    expect(preserved.format).toBe('windows-dpapi-current-user-tpm');
+  } finally {
     await rm(vault, { force: true });
     await rm(`${vault}.lock.dpapi`, { force: true });
     await rmdir(folder);

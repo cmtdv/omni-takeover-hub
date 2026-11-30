@@ -2,7 +2,12 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { chooseAppleExport, EncryptedDpapiVaultStore } from '@omni-hub/dpapi-vault';
+import {
+  chooseAppleExport,
+  EncryptedDpapiVaultStore,
+  selectWindowsVaultProtector,
+  type WindowsVaultProtectorMode,
+} from '@omni-hub/dpapi-vault';
 import { AndroidDiscovery } from './bridges/android/discovery.js';
 import { airplayInput, startLocalPreview, uvcArguments } from './bridges/ios-preview/local-preview.js';
 import { HubDatabase } from './db/index.js';
@@ -74,9 +79,19 @@ async function main(): Promise<void> {
   const path = resolve(root, process.env.HUB_SQLITE_PATH ?? './data/omni-hub.sqlite');
   await mkdir(dirname(path), { recursive: true });
   const db = new HubDatabase(path);
-  const apple = process.platform === 'win32'
-    ? new EncryptedDpapiVaultStore(resolve(root, process.env.DPAPI_VAULT_PATH ?? './data/apple-passwords.dpapi'))
-    : undefined;
+  const protectorMode = z.enum(['auto', 'tpm', 'current-user']).default('auto')
+    .parse(process.env.DPAPI_PROTECTOR_MODE ?? 'auto') as WindowsVaultProtectorMode;
+  const vaultPath = resolve(root, process.env.DPAPI_VAULT_PATH ?? './data/apple-passwords.dpapi');
+  let apple: EncryptedDpapiVaultStore | undefined;
+  try {
+    if (process.platform === 'win32') {
+      const protector = await selectWindowsVaultProtector(vaultPath, protectorMode);
+      apple = new EncryptedDpapiVaultStore(vaultPath, protector);
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   const onePassword = new OnePasswordServiceAccountProvider();
   const refreshAppleMetadata = async () => {
     for (const metadata of await apple?.listMetadata() ?? []) {
