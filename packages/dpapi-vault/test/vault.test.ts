@@ -1,6 +1,9 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseApplePasswordsCsv } from '../src/apple-csv.js';
 import { EncryptedDpapiVaultStore, WindowsDpapiProtector } from '../src/index.js';
@@ -119,6 +122,48 @@ describe('EncryptedDpapiVaultStore', () => {
     await left.importApplePasswordsCsv(csvPath);
     await expect(right.resolveSecret(original.credentialId)).resolves.toMatchObject({ password: 'updated-fixture' });
   });
+
+  it('reuses an abandoned lock file and resumes writes after a competing process is killed', async () => {
+    const lockPath = `${vaultPath}.lock.dpapi`;
+    await writeFile(lockPath, Buffer.alloc(0), { flag: 'wx' });
+    const store = new EncryptedDpapiVaultStore(vaultPath, protector);
+    expect(await store.importApplePasswordsCsv(csvPath)).toBe(1);
+    const [original] = await store.listMetadata();
+    const secondCsv = join(folder, 'after-crash.csv');
+    await writeFile(secondCsv, header + 'Other,https://other.example,user,synthetic-password,,\n');
+
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { DatabaseSync } from 'node:sqlite';
+      const lock = new DatabaseSync(process.argv[1]);
+      lock.exec('BEGIN IMMEDIATE');
+      process.stdout.write('ready');
+      setInterval(() => {}, 60_000);
+    `, lockPath], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const closed = once(holder, 'close');
+    let pending: Promise<number> | undefined;
+    try {
+      await Promise.race([
+        once(holder.stdout, 'data'),
+        closed.then(() => { throw new Error('Lock fixture exited before holding the vault'); }),
+        delay(3000).then(() => { throw new Error('Lock fixture did not become ready'); }),
+      ]);
+      pending = new EncryptedDpapiVaultStore(vaultPath, protector).importApplePasswordsCsv(secondCsv);
+      expect(await Promise.race([pending, delay(200, 'waiting')])).toBe('waiting');
+      expect(await store.listMetadata()).toEqual([original]);
+
+      expect(holder.kill('SIGKILL')).toBe(true);
+      await closed;
+      await expect(pending).resolves.toBe(1);
+      expect(await store.listMetadata()).toEqual(expect.arrayContaining([
+        original, expect.objectContaining({ allowedOrigins: ['https://other.example'] }),
+      ]));
+      expect(await readFile(lockPath)).toHaveLength(0);
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+      await closed;
+      await pending?.catch(() => {});
+    }
+  }, 15_000);
 
   it('blocks production clipboard capture when using the test protector', async () => {
     const store = new EncryptedDpapiVaultStore(vaultPath, protector);

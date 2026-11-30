@@ -67,6 +67,7 @@ it.skipIf(process.platform !== 'win32')('verifies the DPAPI and RSA wrapper and 
   } finally {
     await rm(csv, { force: true });
     await rm(vault, { force: true });
+    await rm(`${vault}.lock.dpapi`, { force: true });
     await rmdir(folder);
   }
 }, 30_000);

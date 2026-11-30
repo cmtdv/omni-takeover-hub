@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import type { CredentialMetadata, VaultSecretPayload } from '@omni-hub/shared-types';
 import { normalizeWebOrigins, parseApplePasswordsCsv, type AppleCredential } from './apple-csv.js';
@@ -139,31 +140,34 @@ export class EncryptedDpapiVaultStore implements DpapiVaultStore {
 
   async #withWriteLock<T>(operation: () => Promise<T>): Promise<T> {
     const lockPath = `${this.#path}.lock.dpapi`;
+    let lock: DatabaseSync;
     try {
       await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
+      lock = new DatabaseSync(lockPath);
     } catch {
       throw new Error('Encrypted vault could not be opened for writing');
     }
     const deadline = performance.now() + 5_000;
-    while (true) {
-      const lock = await open(lockPath, 'wx', 0o600).catch((error: unknown) => {
-        if (errno(error, 'EEXIST')) {
-          return null;
-        }
-        throw new Error('Encrypted vault could not be opened for writing');
-      });
-      if (lock) {
+    try {
+      while (true) {
         try {
-          return await operation();
-        } finally {
-          await lock.close();
-          await unlink(lockPath).catch(() => { throw new Error('Encrypted vault write lock could not be removed'); });
+          // Reserve the writer slot without storing anything in this lock file.
+          lock.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
+          break;
+        } catch (error) {
+          if (!(error instanceof Error) || !('errcode' in error) || error.errcode !== 5) { // SQLITE_BUSY
+            throw new Error('Encrypted vault could not be opened for writing');
+          }
         }
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          throw new Error('Encrypted vault is locked for writing');
+        }
+        await setTimeout(Math.min(50, remaining));
       }
-      if (performance.now() >= deadline) {
-        throw new Error('Encrypted vault is locked for writing');
-      }
-      await setTimeout(50);
+      return await operation();
+    } finally {
+      lock.close();
     }
   }
 
