@@ -87,4 +87,10 @@ export class CircuitBreaker {
     }
     return true;
   }
+
+  restoreTrip(deviceId: string, target: string, timestamp: number): void {
+    const targets = this.#entries.get(deviceId) ?? new Map();
+    this.#entries.set(deviceId, targets);
+    targets.set(target, { failures: [timestamp, timestamp], tripped: true });
+  }
 }

@@ -4,6 +4,7 @@ import type { TakeoverLease } from '@omni-hub/shared-types';
 export type LeaseHolder = Pick<TakeoverLease, 'deviceId' | 'leaseId' | 'operatorId'>;
 
 type LeaseRequest = Pick<TakeoverLease, 'deviceId' | 'operatorId' | 'reason'>;
+export type LeaseEndCause = 'expired' | 'released' | 'revoked';
 
 interface ActiveLease {
   lease: TakeoverLease;
@@ -14,7 +15,7 @@ interface ActiveLease {
 export class TakeoverLeaseManager {
   readonly #leases = new Map<string, ActiveLease>();
 
-  constructor(private readonly onEnded: (deviceId: string) => void = () => {}) {}
+  constructor(private readonly onEnded: (lease: TakeoverLease, cause: LeaseEndCause) => void = () => {}) {}
 
   acquire(request: LeaseRequest, ttlMs: number): TakeoverLease | null {
     this.#validateTtl(ttlMs);
@@ -44,7 +45,7 @@ export class TakeoverLeaseManager {
       return null;
     }
     if (active.expiresAtMs <= Date.now()) {
-      this.revoke(deviceId);
+      this.#end(deviceId, 'expired');
       return null;
     }
     return { ...active.lease };
@@ -68,17 +69,21 @@ export class TakeoverLeaseManager {
   }
 
   release(holder: LeaseHolder): boolean {
-    return this.matches(holder) && this.revoke(holder.deviceId);
+    return this.matches(holder) && this.#end(holder.deviceId, 'released');
   }
 
   revoke(deviceId: string): boolean {
+    return this.#end(deviceId, 'revoked');
+  }
+
+  #end(deviceId: string, cause: LeaseEndCause): boolean {
     const active = this.#leases.get(deviceId);
     if (!active) {
       return false;
     }
     clearTimeout(active.timer);
     this.#leases.delete(deviceId);
-    this.onEnded(deviceId);
+    this.onEnded({ ...active.lease }, cause);
     return true;
   }
 
@@ -105,7 +110,7 @@ export class TakeoverLeaseManager {
         this.#schedule(lease, expiresAtMs);
         return;
       }
-      this.revoke(lease.deviceId);
+      this.#end(lease.deviceId, 'expired');
     }, Math.min(2_147_483_647, Math.max(0, expiresAtMs - Date.now())));
     timer.unref();
     this.#leases.set(lease.deviceId, { lease, expiresAtMs, timer });

@@ -44,10 +44,10 @@ export class EncryptedDpapiVaultStore implements DpapiVaultStore {
 
   async resolveSecret(
     credentialId: string,
-    options?: { includeTotp?: boolean },
+    options?: { includeTotp?: boolean; allowedOrigin?: string },
   ): Promise<VaultSecretPayload | null> {
     const record = (await this.#read()).find((item) => item.credentialId === credentialId);
-    if (!record) {
+    if (!record || (options?.allowedOrigin !== undefined && !record.origins.includes(options.allowedOrigin))) {
       return null;
     }
     const payload = { credentialId, username: record.username, password: record.password };

@@ -1,0 +1,210 @@
+import { setTimeout } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { afterEach, expect, it, vi } from 'vitest';
+import WebSocket from 'ws';
+import { generateSidecarKey, openBrowserSecret } from '@omni-hub/cdp-sidecar/secret-envelope';
+import type { HubToConsoleMessage, HubToSidecarMessage, SidecarToHubMessage, TakeoverLease } from '@omni-hub/shared-types';
+import { consoleWebSocketProtocol } from '@omni-hub/shared-types';
+import { HubDatabase } from '../src/db/index.js';
+import { createHubServer } from '../src/gateway/server.js';
+
+const deviceId = 'test-device';
+const agentName = 'test-agent';
+const deviceToken = 's'.repeat(43);
+const operatorToken = 'o'.repeat(43);
+const otherOperatorToken = 'p'.repeat(43);
+const agentToken = 'a'.repeat(43);
+const origin = 'https://example.com';
+const consoleOrigin = 'http://localhost:3000';
+const secret = { credentialId: 'item-1', username: 'fixture-user', password: 'fixture-password' };
+const cleanup: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) {
+    await close();
+  }
+});
+
+async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>): Promise<T> {
+  const deadline = Date.now() + 3_000;
+  do {
+    const value = await read();
+    if (value !== undefined) {
+      return value;
+    }
+    await setTimeout(10);
+  } while (Date.now() < deadline);
+  throw new Error('Timed out waiting for Hub integration fixture');
+}
+
+async function connect<T>(url: string, token: string): Promise<{ ws: WebSocket; messages: T[] }> {
+  const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } });
+  const messages: T[] = [];
+  ws.on('message', (raw) => messages.push(JSON.parse(raw.toString()) as T));
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.on('error', reject);
+  });
+  cleanup.push(() => ws.terminate());
+  return { ws, messages };
+}
+
+async function setup(allowed: boolean) {
+  const db = new HubDatabase(':memory:');
+  cleanup.push(() => db.close());
+  if (allowed) {
+    db.saveCredentialMetadata({
+      credentialId: secret.credentialId, source: '1password-service-account', label: 'Fixture',
+      allowedOrigins: [origin], allowedAppIds: [], usernameHint: '***', hasTotp: false,
+      updatedAt: new Date(0).toISOString(),
+    });
+    db.savePolicy({
+      ruleId: 'policy-1', enabled: true, agentPattern: agentName, devicePattern: deviceId,
+      targetIdentifier: origin, credentialId: secret.credentialId, autoSubmit: false, maxConsecutiveFailures: 2,
+    });
+  }
+  const resolve = vi.fn(async () => secret);
+  const { app, control } = await createHubServer({
+    db, credentials: { resolve }, consoleOrigins: [consoleOrigin],
+    access: {
+      operators: [{ operatorId: 'operator', token: operatorToken }, { operatorId: 'other', token: otherOperatorToken }],
+      agents: [{ agentName, token: agentToken }],
+      sidecars: [{ deviceId, agentName, name: 'Fixture Browser', token: deviceToken }],
+    },
+  });
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  cleanup.push(() => app.close());
+  const wsBase = base.replace('http:', 'ws:');
+  const local = await connect<HubToConsoleMessage>(`${wsBase}/ws/console`, operatorToken);
+  const sidecar = await connect<HubToSidecarMessage>(`${wsBase}/ws/sidecar`, deviceToken);
+  const keys = generateSidecarKey();
+  const send = (message: SidecarToHubMessage) => sidecar.ws.send(JSON.stringify(message));
+  const register = {
+    type: 'SIDECAR_REGISTER', deviceId, agentName, name: 'Ignored browser name',
+    viewport: { width: 800, height: 600 }, publicKeySpkiBase64: keys.publicKeySpkiBase64,
+  } as const;
+  send(register);
+  await waitFor(() => sidecar.messages.find((message) => message.type === 'SET_AGENT_PAUSE' && !message.paused));
+  const form = (formToken: string, verifiedTopLevelOrigin = origin) => send({
+    type: 'LOGIN_FORM_DETECTED', deviceId, formToken, verifiedTopLevelOrigin,
+    pageUrl: verifiedTopLevelOrigin, fields: [
+      { kind: 'username', selector: 'input:0', bounds: { x: 1, y: 2, width: 200, height: 16 } },
+      { kind: 'password', selector: 'input:1', bounds: { x: 1, y: 20, width: 200, height: 16 } },
+    ],
+  });
+  const nextEnvelope = (index = 0) => waitFor(() =>
+    sidecar.messages.filter((message) => message.type === 'BLIND_SECRET_INJECT')[index]);
+  const post = async (path: string, body: unknown, auth = operatorToken) => app.inject({
+    method: 'POST', url: path, headers: { authorization: `Bearer ${auth}` }, payload: body as object,
+  });
+  return { app, db, control, base, wsBase, local, sidecar, resolve, keys, send, form, nextEnvelope, post };
+}
+
+it('delivers encrypted credentials after a policy match and strips all frames during the mask', async () => {
+  const hub = await setup(true);
+  hub.form('form-1');
+  const message = await hub.nextEnvelope();
+  expect(JSON.stringify(message)).not.toContain(secret.password);
+  expect(openBrowserSecret(hub.keys.privateKey, deviceId, message)).toEqual({
+    username: secret.username, password: secret.password,
+  });
+  hub.send({
+    type: 'SCREENCAST_FRAME', deviceId, timestamp: Date.now(), dataBase64: secret.password,
+    format: 'jpeg', topLevelOrigin: origin, pageTitle: secret.password, masked: true,
+  });
+  await waitFor(() => hub.local.messages.filter((item) => item.type === 'SCREENCAST_FRAME').length >= 2 ? true : undefined);
+  expect(hub.local.messages.filter((item) => item.type === 'SCREENCAST_FRAME').every((frame) => frame.masked && frame.dataBase64 === ''))
+    .toBe(true);
+  hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: message.requestId, success: true });
+  hub.send({ type: 'LOGIN_FORM_CLEARED', deviceId, formToken: 'form-1' });
+  await waitFor(() => hub.db.listAudit().find((audit) => audit.outcome === 'succeeded'));
+  expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('AGENT_ACTIVE');
+  expect(JSON.stringify([hub.local.messages, hub.db.listAudit()])).not.toContain(secret.password);
+});
+
+it('waits in MCP until an acknowledged human lease is explicitly handed back', async () => {
+  const hub = await setup(false);
+  hub.form('unknown-form', 'https://unknown.example');
+  await waitFor(() => hub.local.messages.find((message) => message.type === 'INTERVENTION'));
+  expect(hub.resolve).not.toHaveBeenCalled();
+  const transport = new StreamableHTTPClientTransport(new URL('/mcp', hub.base), {
+    requestInit: { headers: { Authorization: `Bearer ${agentToken}` } },
+  });
+  const client = new Client({ name: 'fixture', version: '1.0.0' });
+  await client.connect(transport);
+  cleanup.push(() => client.close());
+  const listed = await client.listTools();
+  expect(listed.tools.map((tool) => tool.name)).toEqual(['request_human_takeover']);
+  const returned = vi.fn();
+  const waiting = client.callTool({
+    name: 'request_human_takeover',
+    arguments: { deviceId, reason: 'fixture-agent-reason', targetIdentifier: 'https://unknown.example' },
+  }).then((result) => { returned(); return result; });
+
+  const route = `/api/devices/${deviceId}/lease`;
+  const acquired = await hub.post(route, { reason: 'auth_prompt', ttlMs: 10_000 });
+  expect(acquired.statusCode).toBe(201);
+  const { lease } = acquired.json<{ lease: TakeoverLease }>();
+  expect((await hub.post(route, { ttlMs: 1_000 }, otherOperatorToken)).statusCode).toBe(409);
+  const input = (kind: 'mousePressed' | 'mouseReleased') => JSON.stringify({
+    type: 'HUMAN_INPUT_EVENT', deviceId, leaseId: lease.leaseId, event: { kind, x: 12, y: 21 },
+  });
+  hub.local.ws.send(input('mousePressed'));
+  await setTimeout(25);
+  expect(hub.sidecar.messages.some((item) => item.type === 'HUMAN_INPUT_EVENT')).toBe(false);
+  hub.send({ type: 'AGENT_PAUSE_ACK', deviceId, leaseId: lease.leaseId });
+  await waitFor(() => hub.local.messages.find((item) => item.type === 'LEASE_READY'));
+  hub.local.ws.send(input('mousePressed'));
+  hub.local.ws.send(input('mouseReleased'));
+  await waitFor(() => hub.sidecar.messages.filter((item) => item.type === 'HUMAN_INPUT_EVENT').length === 2 ? true : undefined);
+  expect(returned).not.toHaveBeenCalled();
+  expect((await hub.post(`${route}/release`, { leaseId: lease.leaseId, resumeAgent: true }, otherOperatorToken)).statusCode).toBe(409);
+  expect((await hub.post(`${route}/release`, { leaseId: lease.leaseId, resumeAgent: true })).statusCode).toBe(200);
+  await expect(waiting).resolves.toMatchObject({
+    isError: false, content: [{ type: 'text', text: 'Agent may resume.' }],
+  });
+  expect(hub.db.listInterventions().every((event) => event.resolvedAt)).toBe(true);
+  expect(JSON.stringify(hub.db.listInterventions())).not.toContain('fixture-agent-reason');
+});
+
+it('trips and persists an intervention after attempts repeatedly stay in the verified login form', async () => {
+  const hub = await setup(true);
+  hub.form('form-1');
+  const first = await hub.nextEnvelope();
+  hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: first.requestId, success: true });
+  hub.form('form-2');
+  const second = await hub.nextEnvelope(1);
+  hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: second.requestId, success: true });
+  hub.form('form-3');
+  const intervention = await waitFor(() => hub.db.listInterventions().find((event) => event.reason === 'circuit_breaker_tripped'));
+  expect(intervention.targetIdentifier).toBe(origin);
+  expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('CIRCUIT_BROKEN');
+  expect(hub.resolve).toHaveBeenCalledTimes(2);
+  expect((await hub.post(`/api/devices/${deviceId}/circuit/reset`, { targetIdentifier: origin })).statusCode).toBe(200);
+  expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
+});
+
+it('enforces role separation and single-use origin-bound browser tickets', async () => {
+  const hub = await setup(false);
+  const denied = await hub.app.inject({ method: 'GET', url: '/api/credentials', headers: { authorization: `Bearer ${agentToken}` } });
+  expect(denied.statusCode).toBe(401);
+  const ticket = await hub.app.inject({
+    method: 'POST', url: '/api/console-ticket', headers: { authorization: `Bearer ${operatorToken}`, origin: consoleOrigin },
+  });
+  expect(ticket.statusCode).toBe(200);
+  const protocols = [consoleWebSocketProtocol, `ticket.${ticket.json<{ ticket: string }>().ticket}`];
+  const url = `${hub.wsBase}/ws/console`;
+  function browserSocket(origin: string): Promise<WebSocket> {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(url, protocols, { origin });
+      cleanup.push(() => socket.terminate());
+      socket.once('open', () => resolve(socket));
+      socket.on('error', reject);
+    });
+  }
+  await expect(browserSocket('https://invalid.example')).rejects.toThrow();
+  const authorized = await browserSocket(consoleOrigin);
+  expect(authorized.protocol).toBe(consoleWebSocketProtocol);
+  await expect(browserSocket(consoleOrigin)).rejects.toThrow();
+});

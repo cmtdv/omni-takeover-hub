@@ -9,6 +9,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./secret-envelope": {
+      "types": "./src/secret-envelope.ts",
+      "default": "./dist/secret-envelope.js"
     }
   },
   "scripts": {

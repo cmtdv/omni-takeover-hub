@@ -5,7 +5,7 @@ import {
   type TakeoverLease,
 } from '@omni-hub/shared-types';
 import type { HubDatabase } from '../db/index.js';
-import { TakeoverLeaseManager, type LeaseHolder } from './takeover-lease-manager.js';
+import { TakeoverLeaseManager, type LeaseEndCause, type LeaseHolder } from './takeover-lease-manager.js';
 
 type NonHumanState = Exclude<SessionControlState, 'HUMAN_TAKEOVER'>;
 type LeaseReturnState = 'AGENT_ACTIVE' | 'NEED_HUMAN_TAKEOVER' | 'CIRCUIT_BROKEN';
@@ -19,15 +19,19 @@ interface Session {
 
 export class SessionRegistry {
   readonly #sessions = new Map<string, Session>();
-  readonly #leases = new TakeoverLeaseManager((deviceId) => {
-    const session = this.#sessions.get(deviceId);
+  readonly #leases = new TakeoverLeaseManager((lease, cause) => {
+    const session = this.#sessions.get(lease.deviceId);
     if (session?.returnState) {
       session.device.state = session.returnState;
       session.returnState = undefined;
     }
+    this.onLeaseEnded?.(lease, cause);
   });
 
-  constructor(private readonly store?: Pick<HubDatabase, 'listDevices' | 'saveDevice'>) {
+  constructor(
+    private readonly store?: Pick<HubDatabase, 'listDevices' | 'saveDevice'>,
+    private readonly onLeaseEnded?: (lease: TakeoverLease, cause: LeaseEndCause) => void,
+  ) {
     for (const device of store?.listDevices() ?? []) {
       this.#sessions.set(device.deviceId, { device: { ...device, state: 'OFFLINE' }, operationActive: false });
     }
@@ -105,6 +109,7 @@ export class SessionRegistry {
       }
       session.returnState = undefined;
       session.device.currentContext = undefined;
+      session.device.state = 'OFFLINE';
       this.#leases.revoke(deviceId);
     }
     if (current === 'OFFLINE' && next === 'AGENT_ACTIVE' && session.reconnectState) {
@@ -143,6 +148,13 @@ export class SessionRegistry {
 
   getTakeover(deviceId: string): TakeoverLease | null {
     return this.#leases.get(deviceId);
+  }
+
+  updateContext(deviceId: string, context?: DeviceDescriptor['currentContext']): void {
+    const session = this.#sessions.get(deviceId);
+    if (session) {
+      session.device.currentContext = context && structuredClone(context);
+    }
   }
 
   renewTakeover(holder: LeaseHolder, ttlMs: number): TakeoverLease | null {
