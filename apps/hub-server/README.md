@@ -11,7 +11,7 @@ Use `pnpm build` and `pnpm dev:server` from the workspace. The Hub loads the roo
 
 On Windows, Apple credential metadata is indexed from the local DPAPI vault at startup. An operator can register an authorized 1Password item through `POST /api/credentials/onepassword` with its item ID and bound target. Enabled policies must reference an exact target in that credential's metadata.
 
-The most recent recorded unattended login failure and any open circuit intervention survive a Hub restart. Consecutive failures are counted within the 10-minute window independently for each device and verified target. Reset an open circuit through the operator endpoint, then complete and release a takeover to resume the agent.
+The Hub records an unattended login attempt before dispatch. If it disconnects or restarts before verifying that the device left the login state, the interrupted attempt counts toward the 10-minute failure window at its original start time. The latest failure and any open circuit intervention survive a restart. Reset an open circuit through the operator endpoint, then complete and release a takeover to resume the agent.
 
 ## Android host
 

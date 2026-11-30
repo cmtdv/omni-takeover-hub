@@ -8,8 +8,16 @@ import type {
   InterventionEvent,
 } from '@omni-hub/shared-types';
 import { schema } from './schema.js';
+import type { CircuitOutcome } from '../policy/circuit-breaker.js';
 
 export type { AuditEntry, AuditRecord } from '@omni-hub/shared-types';
+
+export interface PendingAuthAttempt {
+  deviceId: string;
+  targetIdentifier: string;
+  startedAt: number;
+  limit: number;
+}
 
 const interventionMessages: Record<InterventionEvent['reason'], string> = {
   unknown_credential: 'No matching credential is available.',
@@ -155,26 +163,45 @@ export class HubDatabase {
     `).get(deviceId, target)?.failed_at_ms as number | undefined);
   }
 
-  saveAuthFailure(deviceId: string, target: string, timestamp: number): void {
+  beginAuthAttempt(attempt: PendingAuthAttempt): void {
     suppressSqlDetails(() => this.#database.prepare(`
-      INSERT INTO recent_auth_failures (device_id, target_identifier, failed_at_ms) VALUES (?, ?, ?)
-      ON CONFLICT (device_id, target_identifier) DO UPDATE SET failed_at_ms = excluded.failed_at_ms
-    `).run(deviceId, target, timestamp));
+      INSERT INTO pending_auth_attempts (device_id, target_identifier, started_at_ms, failure_limit) VALUES (?, ?, ?, ?)
+    `).run(attempt.deviceId, attempt.targetIdentifier, attempt.startedAt, attempt.limit));
   }
 
-  clearAuthFailure(deviceId: string, target: string): boolean {
+  listPendingAuthAttempts(deviceId?: string): PendingAuthAttempt[] {
     return suppressSqlDetails(() => this.#database.prepare(`
-      DELETE FROM recent_auth_failures WHERE device_id = ? AND target_identifier = ?
-    `).run(deviceId, target).changes > 0);
+      SELECT * FROM pending_auth_attempts WHERE (? IS NULL OR device_id = ?) ORDER BY device_id
+    `).all(deviceId ?? null, deviceId ?? null).map((row) => ({
+      deviceId: row.device_id as string,
+      targetIdentifier: row.target_identifier as string,
+      startedAt: row.started_at_ms as number,
+      limit: row.failure_limit as number,
+    })));
   }
 
-  saveCircuitTrip(event: InterventionEvent): void {
-    suppressSqlDetails(() => {
+  commitAuthOutcome(deviceId: string, target: string, outcome: CircuitOutcome, startedAt?: number): boolean {
+    return suppressSqlDetails(() => {
       this.#database.exec('BEGIN IMMEDIATE');
       try {
-        this.saveIntervention(event);
-        this.clearAuthFailure(event.deviceId, event.targetIdentifier);
+        if (startedAt !== undefined) {
+          const pending = this.#database.prepare(`
+            DELETE FROM pending_auth_attempts WHERE device_id = ? AND target_identifier = ? AND started_at_ms = ?
+          `).run(deviceId, target, startedAt);
+          if (pending.changes !== 1) throw new Error('Authentication attempt was already settled');
+          this.appendAudit({ deviceId, action: 'autofill', outcome: outcome.kind === 'left_login' ? 'succeeded' : 'failed' });
+        }
+        const change = outcome.kind === 'still_in_login'
+          ? this.#database.prepare(`
+            INSERT INTO recent_auth_failures (device_id, target_identifier, failed_at_ms) VALUES (?, ?, ?)
+            ON CONFLICT (device_id, target_identifier) DO UPDATE SET failed_at_ms = excluded.failed_at_ms
+          `).run(deviceId, target, outcome.failedAt)
+          : this.#database.prepare(`
+            DELETE FROM recent_auth_failures WHERE device_id = ? AND target_identifier = ?
+          `).run(deviceId, target);
+        if (outcome.kind === 'tripped') this.saveIntervention(outcome.event);
         this.#database.exec('COMMIT');
+        return change.changes > 0;
       } catch (error) {
         this.#database.exec('ROLLBACK');
         throw error;

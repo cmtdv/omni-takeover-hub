@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AutofillPolicyRule, CredentialMetadata, DeviceDescriptor, InterventionEvent } from '@omni-hub/shared-types';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HubDatabase, type AuditEntry } from '../src/db/index.js';
 import { CircuitBreaker } from '../src/policy/circuit-breaker.js';
 import { SessionRegistry } from '../src/sessions/session-registry.js';
@@ -113,7 +113,10 @@ describe('HubDatabase', () => {
       expect(reader.prepare('PRAGMA table_info(audit_logs)').all().map((column) => column.name)).toEqual([
         'audit_id', 'device_id', 'action', 'outcome', 'created_at',
       ]);
-      const tables = ['devices', 'credential_metadata', 'autofill_policies', 'intervention_events', 'recent_auth_failures', 'audit_logs'];
+      const tables = [
+        'devices', 'credential_metadata', 'autofill_policies', 'intervention_events',
+        'recent_auth_failures', 'pending_auth_attempts', 'audit_logs',
+      ];
       for (const table of tables) {
         const columns = reader.prepare(`PRAGMA table_info(${table})`).all();
         expect(columns.length).toBeGreaterThan(0);
@@ -145,6 +148,30 @@ describe('HubDatabase', () => {
     afterDeparture.recordOutcome(deviceId, targetIdentifier, 'left_login');
     expect(store.recentAuthFailureAt(deviceId, targetIdentifier)).toBeUndefined();
     expect(afterDeparture.status(deviceId, targetIdentifier)).toMatchObject({ tripped: false, consecutiveFailures: 0 });
+  });
+
+  it('settles a pending failure atomically using its original time', () => {
+    const { deviceId } = device;
+    const { targetIdentifier } = rule;
+    const firstAt = Date.parse(timestamp);
+    store.saveDevice(device);
+    new CircuitBreaker(() => firstAt, store).recordOutcome(deviceId, targetIdentifier, 'still_in_login');
+    const pending = { deviceId, targetIdentifier, limit: 2, startedAt: firstAt + 599_999 };
+    store.beginAuthAttempt(pending);
+    const breaker = new CircuitBreaker(() => firstAt + 1_200_000, store);
+    const commit = () => breaker.recordOutcome(deviceId, targetIdentifier, 'still_in_login', pending.limit, pending.startedAt);
+    const save = vi.spyOn(store, 'saveIntervention').mockImplementationOnce(() => { throw new Error('Fixture storage failure'); });
+
+    expect(commit).toThrow(/^SQLite metadata operation failed$/);
+    expect(store.listPendingAuthAttempts()).toEqual([pending]);
+    expect(store.recentAuthFailureAt(deviceId, targetIdentifier)).toBe(firstAt);
+    expect(store.listAudit()).toEqual([]);
+    save.mockRestore();
+
+    expect(commit()).toMatchObject({ reason: 'circuit_breaker_tripped' });
+    expect(store.listPendingAuthAttempts()).toEqual([]);
+    expect(store.recentAuthFailureAt(deviceId, targetIdentifier)).toBeUndefined();
+    expect(store.listAudit()).toHaveLength(1);
   });
 
   it('uses fixed errors for invalid SQL values and enforces metadata references', () => {

@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -136,6 +137,8 @@ it('delivers encrypted credentials after a policy match and strips all frames du
   hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: message.requestId, success: true });
   hub.send({ type: 'LOGIN_FORM_CLEARED', deviceId, formToken: 'form-1' });
   await waitFor(() => hub.db.listAudit().find((audit) => audit.outcome === 'succeeded'));
+  expect(hub.db.listPendingAuthAttempts()).toEqual([]);
+  expect(hub.db.recentAuthFailureAt(deviceId, origin)).toBeUndefined();
   expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('AGENT_ACTIVE');
   expect(JSON.stringify([hub.local.messages, hub.db.listAudit()])).not.toContain(secret.password);
 });
@@ -234,15 +237,62 @@ it('counts a failure from before a Hub restart and restores the resulting open c
   expect(third.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
 });
 
-it('pauses the device when a failed authentication attempt cannot be recorded', async () => {
+it('recovers an interrupted request from the database state before its acknowledgement', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'omni-pending-auth-'));
+  const liveFile = join(folder, 'live.sqlite');
+  const snapshotFile = join(folder, 'interrupted.sqlite');
+  cleanup.push(() => {
+    rmSync(liveFile, { force: true });
+    rmSync(snapshotFile, { force: true });
+    rmdirSync(folder);
+  });
+  const first = await setup(true, liveFile);
+  first.form('completed-failure');
+  const completed = await first.nextEnvelope();
+  first.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: completed.requestId, success: false });
+  await waitFor(() => first.db.listAudit().find((audit) => audit.outcome === 'failed'));
+  first.form('interrupted-attempt');
+  await first.nextEnvelope(1);
+  expect(first.db.listPendingAuthAttempts()).toMatchObject([{ deviceId, targetIdentifier: origin, limit: 2 }]);
+  expect(first.db.listAudit()).toHaveLength(1);
+
+  // Capture exactly what is durable while the second request is waiting for its acknowledgement.
+  const reader = new DatabaseSync(liveFile, { readOnly: true });
+  try {
+    reader.prepare('VACUUM INTO ?').run(snapshotFile);
+  } finally {
+    reader.close();
+  }
+  await first.close();
+
+  const recovered = await setup(false, snapshotFile, true);
+  expect(recovered.control.sessions.getDevice(deviceId)?.state).toBe('CIRCUIT_BROKEN');
+  expect(recovered.db.listInterventions()).toMatchObject([{ reason: 'circuit_breaker_tripped', targetIdentifier: origin }]);
+  expect(recovered.db.listPendingAuthAttempts()).toEqual([]);
+  expect(recovered.db.listAudit()).toHaveLength(2);
+  expect(recovered.resolve).not.toHaveBeenCalled();
+  expect(readFileSync(snapshotFile).includes(Buffer.from(secret.password))).toBe(false);
+});
+
+it('pauses and retains the pending attempt when the outcome cannot be recorded', async () => {
   const hub = await setup(true);
-  vi.spyOn(hub.db, 'saveAuthFailure').mockImplementationOnce(() => { throw new Error('Fixture storage failure'); });
+  vi.spyOn(hub.db, 'commitAuthOutcome').mockImplementationOnce(() => { throw new Error('Fixture storage failure'); });
   hub.form('storage-error-form');
   const request = await hub.nextEnvelope();
   hub.send({ type: 'BLIND_INJECT_ACK', deviceId, requestId: request.requestId, success: false });
   await waitFor(() => hub.sidecar.messages.find((message) => message.type === 'SET_AGENT_PAUSE' && message.paused));
   expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
+  expect(hub.db.listPendingAuthAttempts()).toHaveLength(1);
   expect(hub.resolve).toHaveBeenCalledTimes(1);
+});
+
+it('pauses before dispatch when the pending attempt cannot be recorded', async () => {
+  const hub = await setup(true);
+  vi.spyOn(hub.db, 'beginAuthAttempt').mockImplementationOnce(() => { throw new Error('Fixture storage failure'); });
+  hub.form('pending-write-error');
+  await waitFor(() => hub.sidecar.messages.find((message) => message.type === 'SET_AGENT_PAUSE' && message.paused));
+  expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('NEED_HUMAN_TAKEOVER');
+  expect(hub.sidecar.messages.some((message) => message.type === 'BLIND_SECRET_INJECT')).toBe(false);
 });
 
 it('enforces role separation and single-use origin-bound browser tickets', async () => {

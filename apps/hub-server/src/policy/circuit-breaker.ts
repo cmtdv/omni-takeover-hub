@@ -10,11 +10,14 @@ interface BreakerEntry {
   tripped: boolean;
 }
 
+export type CircuitOutcome =
+  | { kind: 'left_login' }
+  | { kind: 'still_in_login'; failedAt: number }
+  | { kind: 'tripped'; event: InterventionEvent };
+
 interface CircuitFailureStore {
   recentAuthFailureAt(deviceId: string, target: string): number | undefined;
-  saveAuthFailure(deviceId: string, target: string, timestamp: number): void;
-  clearAuthFailure(deviceId: string, target: string): boolean;
-  saveCircuitTrip(event: InterventionEvent): void;
+  commitAuthOutcome(deviceId: string, target: string, outcome: CircuitOutcome, startedAt?: number): boolean;
 }
 
 export class CircuitBreaker {
@@ -36,7 +39,7 @@ export class CircuitBreaker {
       const now = this.now();
       const failures = entry.tripped ? entry.failures : entry.failures.filter((time) => time >= now - windowMs);
       if (!failures.length) {
-        this.reset(deviceId, target);
+        if (!this.store) this.#forget(deviceId, target);
         return status;
       }
       status.consecutiveFailures = failures.length;
@@ -53,6 +56,7 @@ export class CircuitBreaker {
     target: string,
     outcome: 'left_login' | 'still_in_login',
     configuredLimit = maximumFailures,
+    startedAt?: number,
   ): InterventionEvent | null {
     let targets = this.#entries.get(deviceId);
     const existing = this.#entry(deviceId, target);
@@ -60,13 +64,15 @@ export class CircuitBreaker {
       return null;
     }
     if (outcome === 'left_login') {
-      this.reset(deviceId, target);
+      this.store?.commitAuthOutcome(deviceId, target, { kind: outcome }, startedAt);
+      this.#forget(deviceId, target);
       return null;
     }
 
     const now = this.now();
-    const failures = existing?.failures.filter((time) => time >= now - windowMs) ?? [];
-    failures.push(now);
+    const failedAt = startedAt ?? now;
+    const failures = existing?.failures.filter((time) => time >= failedAt - windowMs) ?? [];
+    failures.push(failedAt);
     const limit = Number.isInteger(configuredLimit) && configuredLimit > 0
       ? Math.min(maximumFailures, configuredLimit)
       : maximumFailures;
@@ -80,11 +86,8 @@ export class CircuitBreaker {
       message: trippedMessage,
       createdAt: new Date(now).toISOString(),
     } : null;
-    if (event) {
-      this.store?.saveCircuitTrip(event);
-    } else {
-      this.store?.saveAuthFailure(deviceId, target, now);
-    }
+    this.store?.commitAuthOutcome(deviceId, target, event ? { kind: 'tripped', event } : { kind: outcome, failedAt }, startedAt);
+    if (this.store && !event) return null;
     if (!targets) {
       targets = new Map();
       this.#entries.set(deviceId, targets);
@@ -94,10 +97,14 @@ export class CircuitBreaker {
   }
 
   reset(deviceId: string, target: string): boolean {
-    const cleared = this.store?.clearAuthFailure(deviceId, target) ?? false;
+    const cleared = this.store?.commitAuthOutcome(deviceId, target, { kind: 'left_login' }) ?? false;
+    return this.#forget(deviceId, target) || cleared;
+  }
+
+  #forget(deviceId: string, target: string): boolean {
     const targets = this.#entries.get(deviceId);
     if (!targets?.delete(target)) {
-      return cleared;
+      return false;
     }
     if (!targets.size) {
       this.#entries.delete(deviceId);

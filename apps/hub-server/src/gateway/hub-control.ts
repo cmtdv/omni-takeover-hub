@@ -9,7 +9,7 @@ import { sealBrowserSecret } from '@omni-hub/cdp-sidecar/secret-envelope';
 import type { AndroidScrcpyDriver } from '../bridges/android/android-driver.js';
 import type { ConnectedAndroid } from '../bridges/android/discovery.js';
 import type { AndroidLoginObservation } from '../bridges/android/ui-automator.js';
-import type { HubDatabase } from '../db/index.js';
+import type { HubDatabase, PendingAuthAttempt } from '../db/index.js';
 import { AutofillPolicyEngine } from '../policy/autofill-policy-engine.js';
 import { CircuitBreaker } from '../policy/circuit-breaker.js';
 import { SessionRegistry } from '../sessions/session-registry.js';
@@ -84,6 +84,9 @@ export class HubControl {
       if (event.reason === 'circuit_breaker_tripped' && !event.resolvedAt) {
         this.#policy.circuitBreaker.restoreTrip(event.deviceId, event.targetIdentifier, Date.parse(event.createdAt));
       }
+    }
+    for (const attempt of db.listPendingAuthAttempts()) {
+      this.#settleAuthAttempt(attempt, 'disconnected');
     }
   }
 
@@ -454,7 +457,8 @@ export class HubControl {
         type: 'SCREENCAST_FRAME', deviceId, timestamp: Date.now(), format: 'jpeg', dataBase64: '',
         topLevelOrigin: state.appId, pageTitle: state.appId, masked: true,
       });
-      let leftLogin = false;
+      let attempt: PendingAuthAttempt | null = null;
+      let outcome: Outcome = 'still_in_login';
       try {
         const payload = await this.credentials.resolve(metadata, target, false);
         if (this.#android.get(deviceId) !== peer) return;
@@ -465,19 +469,21 @@ export class HubControl {
           this.#escalateDevice(deviceId, state.appId, 'unknown_credential');
           return;
         }
+        attempt = this.#beginAuthAttempt(deviceId, state.appId, current.rule.maxConsecutiveFailures);
+        if (!attempt) return;
         await peer.driver.blindInjectText({
           text: payload.password, expectedAppIdentifier: state.appId, pressEnterAfter: current.rule.autoSubmit,
         });
         await delay(maskMs);
         const after = await peer.driver.inspectLogin();
-        leftLogin = after !== null && (after.appId !== state.appId || !after.passwordFocused);
+        if (this.#android.get(deviceId) === peer && after !== null && (after.appId !== state.appId || !after.passwordFocused)) {
+          outcome = 'left_login';
+        }
       } catch {
         // A failed transport or unverified result counts as a failed attempt.
+      } finally {
+        if (attempt) this.#finishAuthAttempt(attempt, outcome);
       }
-      if (this.#android.get(deviceId) !== peer) return;
-      this.#recordAuthOutcome(
-        deviceId, state.appId, leftLogin ? 'left_login' : 'still_in_login', decision.rule.maxConsecutiveFailures,
-      );
     }).finally(() => this.#emitDevice(deviceId));
   }
 
@@ -629,11 +635,14 @@ export class HubControl {
         requestId, expectedTopLevelOrigin: origin, formToken: form.formToken,
         autoSubmit: rule.autoSubmit, maskDurationMs: maskMs,
       }, selected);
-      const outcome = await this.#sendAutofill(peer, form, envelope);
-      if (outcome === 'disconnected') {
-        return;
+      const attempt = this.#beginAuthAttempt(deviceId, origin, currentPolicy.rule.maxConsecutiveFailures);
+      if (!attempt) return;
+      let outcome: Outcome = 'disconnected';
+      try {
+        outcome = await this.#sendAutofill(peer, form, envelope);
+      } finally {
+        this.#finishAuthAttempt(attempt, outcome);
       }
-      this.#recordAuthOutcome(deviceId, origin, outcome, currentPolicy.rule.maxConsecutiveFailures);
     }).catch(() => {
       if (this.#peers.get(deviceId) === peer && peer.form) {
         try {
@@ -694,20 +703,45 @@ export class HubControl {
     this.#escalateDevice(peer.principal.deviceId, targetIdentifier, reason);
   }
 
-  #recordAuthOutcome(deviceId: string, targetIdentifier: string, outcome: Exclude<Outcome, 'disconnected'>, limit: number): void {
+  #beginAuthAttempt(deviceId: string, targetIdentifier: string, limit: number): PendingAuthAttempt | null {
     try {
-      const event = this.#policy.circuitBreaker.recordOutcome(deviceId, targetIdentifier, outcome, limit);
-      if (event) {
-        this.sessions.transitionState(deviceId, 'CIRCUIT_BROKEN');
-        this.#broadcast({ type: 'INTERVENTION', event });
-        this.#publishState(deviceId);
+      for (const pending of this.db.listPendingAuthAttempts(deviceId)) {
+        this.#settleAuthAttempt(pending, 'disconnected');
       }
-      this.#audit(deviceId, 'autofill', outcome === 'left_login' ? 'succeeded' : 'failed');
+      if (this.sessions.getDevice(deviceId)?.state !== 'AUTOFILL_IN_FLIGHT') return null;
+      const attempt = { deviceId, targetIdentifier, limit, startedAt: Date.now() };
+      this.db.beginAuthAttempt(attempt);
+      return attempt;
     } catch {
-      if (this.sessions.getDevice(deviceId)?.state === 'AUTOFILL_IN_FLIGHT') {
-        this.sessions.transitionState(deviceId, 'NEED_HUMAN_TAKEOVER');
-        this.#publishState(deviceId);
-      }
+      this.#pauseForStorageFailure(deviceId);
+      return null;
+    }
+  }
+
+  #finishAuthAttempt(attempt: PendingAuthAttempt, outcome: Outcome): void {
+    try {
+      this.#settleAuthAttempt(attempt, outcome);
+    } catch {
+      this.#pauseForStorageFailure(attempt.deviceId);
+    }
+  }
+
+  #settleAuthAttempt({ deviceId, targetIdentifier, limit, startedAt }: PendingAuthAttempt, outcome: Outcome): void {
+    const event = this.#policy.circuitBreaker.recordOutcome(
+      deviceId, targetIdentifier, outcome === 'left_login' ? outcome : 'still_in_login', limit, startedAt,
+    );
+    if (!event) return;
+    if (this.sessions.getDevice(deviceId)?.state !== 'OFFLINE') {
+      this.sessions.transitionState(deviceId, 'CIRCUIT_BROKEN');
+    }
+    this.#broadcast({ type: 'INTERVENTION', event });
+    this.#publishState(deviceId);
+  }
+
+  #pauseForStorageFailure(deviceId: string): void {
+    if (this.sessions.getDevice(deviceId)?.state === 'AUTOFILL_IN_FLIGHT') {
+      this.sessions.transitionState(deviceId, 'NEED_HUMAN_TAKEOVER');
+      this.#publishState(deviceId);
     }
   }
 

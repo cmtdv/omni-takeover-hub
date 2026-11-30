@@ -55,6 +55,13 @@ export const schema = `
     PRIMARY KEY (device_id, target_identifier)
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS pending_auth_attempts (
+    device_id TEXT PRIMARY KEY NOT NULL REFERENCES devices(device_id),
+    target_identifier TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    failure_limit INTEGER NOT NULL CHECK (failure_limit > 0)
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS audit_logs (
     audit_id INTEGER PRIMARY KEY,
     device_id TEXT NOT NULL REFERENCES devices(device_id),
