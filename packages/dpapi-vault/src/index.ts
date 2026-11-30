@@ -9,5 +9,6 @@ export interface DpapiVaultStore {
 
 export { EncryptedDpapiVaultStore } from './store.js';
 export { WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';
+export { WindowsTpmDpapiProtector } from './windows-tpm-dpapi.js';
 export { generateVaultTotp } from './totp.js';
 export { chooseAppleExport } from './operator-file-picker.js';

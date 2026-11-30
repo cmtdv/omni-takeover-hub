@@ -97,6 +97,7 @@ async function main(): Promise<void> {
     })),
   };
   try {
+    await apple?.migrateCurrentUserVault();
     await refreshAppleMetadata();
     const { app, control } = await createHubServer({
       db, credentials: sources, access,

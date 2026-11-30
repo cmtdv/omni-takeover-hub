@@ -127,7 +127,7 @@ describe('EncryptedDpapiVaultStore', () => {
   });
 
   it.skipIf(process.platform !== 'win32')('round-trips through Windows DPAPI using the current user', async () => {
-    const store = new EncryptedDpapiVaultStore(vaultPath);
+    const store = new EncryptedDpapiVaultStore(vaultPath, new WindowsDpapiProtector());
     await expect(store.importApplePasswordsCsv(csvPath, true)).resolves.toBe(1);
     const [metadata] = await store.listMetadata();
     await expect(store.resolveSecret(metadata.credentialId)).resolves.toMatchObject({ password });

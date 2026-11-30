@@ -9,6 +9,7 @@ import type { DpapiVaultStore } from './index.js';
 import { captureConfirmedClipboard } from './operator-clipboard.js';
 import { generateVaultTotp } from './totp.js';
 import { maxVaultBytes, WindowsDpapiProtector, type VaultProtector } from './windows-dpapi.js';
+import { WindowsTpmDpapiProtector } from './windows-tpm-dpapi.js';
 
 interface StoredCredential extends AppleCredential {
   credentialId: string;
@@ -19,13 +20,28 @@ function errno(error: unknown, code: string): boolean {
   return error instanceof Error && (error as NodeJS.ErrnoException).code === code;
 }
 
+function vaultHeader(format: VaultProtector['format']): Buffer {
+  return Buffer.from(`omni-vault/1/${format}\0`);
+}
+
 export class EncryptedDpapiVaultStore implements DpapiVaultStore {
   readonly #path: string;
   readonly #header: Buffer;
 
-  constructor(filePath: string, private readonly protector: VaultProtector = new WindowsDpapiProtector()) {
+  constructor(filePath: string, private readonly protector: VaultProtector = new WindowsTpmDpapiProtector()) {
     this.#path = resolve(filePath);
-    this.#header = Buffer.from(`omni-vault/1/${protector.format}\0`);
+    this.#header = vaultHeader(protector.format);
+  }
+
+  async migrateCurrentUserVault(): Promise<boolean> {
+    if (this.protector.format !== 'windows-dpapi-current-user-tpm') return false;
+    const previousHeader = vaultHeader('windows-dpapi-current-user');
+    if (!await this.#hasHeader(previousHeader)) return false;
+    return this.#withWriteLock(async () => {
+      if (!await this.#hasHeader(previousHeader)) return false;
+      await this.#write(await this.#read(new WindowsDpapiProtector()));
+      return true;
+    });
   }
 
   async listMetadata(): Promise<CredentialMetadata[]> {
@@ -72,7 +88,7 @@ export class EncryptedDpapiVaultStore implements DpapiVaultStore {
 
   /** Start only from a local operator action. Returns no clipboard content. */
   async importOperatorClipboard(input: { url: string; username: string; label?: string }): Promise<void> {
-    if (this.protector.format !== 'windows-dpapi-current-user') {
+    if (this.protector.format === 'test-only-aes-gcm') {
       throw new Error('Operator clipboard import requires Windows current-user DPAPI');
     }
     const origins = normalizeWebOrigins(input.url);
@@ -80,8 +96,13 @@ export class EncryptedDpapiVaultStore implements DpapiVaultStore {
       throw new Error('Operator clipboard import requires one origin');
     }
     await this.#withWriteLock(async () => {
+      if (this.protector.format === 'windows-dpapi-current-user-tpm') {
+        // Verify the new store is usable before the operator confirms clearing the clipboard.
+        await this.#read();
+        await this.protector.protect(Buffer.alloc(1));
+      }
       const encrypted = await captureConfirmedClipboard(origins[0]);
-      const plain = await this.protector.unprotect(encrypted);
+      const plain = await new WindowsDpapiProtector().unprotect(encrypted);
       try {
         const password = new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true }).decode(plain);
         await this.#saveCredentials([{
@@ -146,29 +167,48 @@ export class EncryptedDpapiVaultStore implements DpapiVaultStore {
     }
   }
 
-  async #read(): Promise<StoredCredential[]> {
-    const file = await open(this.#path, 'r').catch((error: unknown) => {
+  async #open() {
+    return open(this.#path, 'r').catch((error: unknown) => {
       if (errno(error, 'ENOENT')) {
         return null;
       }
       throw new Error('Encrypted vault could not be read');
     });
+  }
+
+  async #hasHeader(expected: Buffer): Promise<boolean> {
+    const file = await this.#open();
+    if (!file) return false;
+    try {
+      const header = Buffer.alloc(expected.length);
+      const { bytesRead } = await file.read(header, { position: 0, length: header.length });
+      return bytesRead === header.length && header.equals(expected);
+    } catch {
+      throw new Error('Encrypted vault could not be read');
+    } finally {
+      await file.close();
+    }
+  }
+
+  async #read(protector = this.protector): Promise<StoredCredential[]> {
+    const file = await this.#open();
     if (!file) {
       return [];
     }
 
     let plaintext: Buffer | undefined;
     try {
+      const header = vaultHeader(protector.format);
       const stat = await file.stat();
-      if (!stat.isFile() || stat.size <= this.#header.length || stat.size > maxVaultBytes) {
+      if (!stat.isFile() || stat.size <= header.length || stat.size > maxVaultBytes) {
         throw new Error();
       }
       const data = Buffer.alloc(stat.size);
       const { bytesRead } = await file.read(data, { position: 0, length: data.length });
-      if (bytesRead !== data.length || !data.subarray(0, this.#header.length).equals(this.#header)) {
+      if (bytesRead !== data.length || !data.subarray(0, header.length).equals(header)) {
         throw new Error();
       }
-      plaintext = await this.protector.unprotect(data.subarray(this.#header.length));
+      plaintext = await protector.unprotect(data.subarray(header.length));
       return JSON.parse(plaintext.toString('utf8')) as StoredCredential[];
     } catch {
       throw new Error('Encrypted vault could not be read');

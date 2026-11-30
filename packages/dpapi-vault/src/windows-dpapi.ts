@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
 export interface VaultProtector {
-  readonly format: 'windows-dpapi-current-user' | 'test-only-aes-gcm';
+  readonly format: 'windows-dpapi-current-user' | 'windows-dpapi-current-user-tpm' | 'test-only-aes-gcm';
   protect(plain: Buffer): Promise<Buffer>;
   unprotect(ciphertext: Buffer): Promise<Buffer>;
 }
