@@ -42,6 +42,8 @@ omni-takeover-hub/
 
 ## 交给 Codex 开发指南
 
+开发环境使用 Node.js 22.13+（22 系列）或 24+ 与根目录指定的 pnpm 版本。SQLite 元数据层使用 Node 内置的 `node:sqlite`。
+
 本仓库已为 **Codex** 完成任务拆解与类型契约预置：
 - **编码规范与安全约束**：详见 [AGENTS.md](./AGENTS.md)
 - **总体架构与硬件协议**：详见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)

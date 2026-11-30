@@ -12,6 +12,16 @@ export type SessionControlState =
   | 'HUMAN_TAKEOVER'      // Human holds exclusive lease lock; bot commands are paused
   | 'CIRCUIT_BROKEN';     // >= 2 consecutive unattended auth failures; auto-retry halted
 
+/** Lease release restores the pre-acquisition state. HUMAN_TAKEOVER is lease-managed. */
+export const sessionControlTransitions = {
+  OFFLINE: ['AGENT_ACTIVE', 'NEED_HUMAN_TAKEOVER', 'CIRCUIT_BROKEN'],
+  AGENT_ACTIVE: ['OFFLINE', 'AUTOFILL_IN_FLIGHT', 'NEED_HUMAN_TAKEOVER', 'HUMAN_TAKEOVER', 'CIRCUIT_BROKEN'],
+  AUTOFILL_IN_FLIGHT: ['OFFLINE', 'AGENT_ACTIVE', 'NEED_HUMAN_TAKEOVER', 'CIRCUIT_BROKEN'],
+  NEED_HUMAN_TAKEOVER: ['OFFLINE', 'AGENT_ACTIVE', 'HUMAN_TAKEOVER', 'CIRCUIT_BROKEN'],
+  HUMAN_TAKEOVER: ['OFFLINE', 'AGENT_ACTIVE', 'NEED_HUMAN_TAKEOVER', 'CIRCUIT_BROKEN'],
+  CIRCUIT_BROKEN: ['OFFLINE', 'AGENT_ACTIVE', 'NEED_HUMAN_TAKEOVER', 'HUMAN_TAKEOVER'],
+} as const satisfies Record<SessionControlState, readonly SessionControlState[]>;
+
 export interface BoundingBox {
   x: number;
   y: number;

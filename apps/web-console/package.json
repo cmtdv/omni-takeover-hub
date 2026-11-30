@@ -2,10 +2,11 @@
   "name": "@omni-hub/web-console",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "build": "node --eval \"console.log('Next.js build to be implemented in TASK-06')\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --eval \"console.log('@omni-hub/web-console stub ok')\"",
+    "test": "vitest run --config ../../vitest.config.mts --passWithNoTests",
     "dev": "node --eval \"console.log('Next.js dev server to be implemented in TASK-06')\""
   },
   "dependencies": {
