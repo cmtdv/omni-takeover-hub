@@ -65,7 +65,7 @@ export function ConsoleApp() {
 
   async function acquire(device: DeviceDescriptor) {
     if (!connected || pending || hub.leases[device.deviceId] ||
-        device.state === 'OFFLINE' || device.state === 'AUTOFILL_IN_FLIGHT') return;
+        device.state === 'OFFLINE' || device.state === 'PREVIEW_ONLY' || device.state === 'AUTOFILL_IN_FLIGHT') return;
     setPending(true);
     setDetailError('');
     try {
@@ -190,11 +190,18 @@ export function ConsoleApp() {
         </section>}
       </> : <Settings key={tab} hub={hub} page={tab} />)}
     </main>
-    {!signedOut && selected && <Takeover
+    {!signedOut && selected && (selected.streamInfo.transport === 'uvc-capture' ? (
+      <Dialog title={selected.name} onClose={() => select()} wide>
+        <div className="dialog__content takeover">
+          <div className="section-bar takeover__bar"><Badge state={selected.state} /></div>
+          <DeviceScreen device={selected} frames={hub.frames} />
+        </div>
+      </Dialog>
+    ) : <Takeover
       hub={hub} device={selected} lease={selectedLease} pending={pending} error={detailError}
       onAcquire={() => void acquire(selected)} onClose={() => void closeTakeover()}
       onHandback={() => void closeTakeover(true)}
-    />}
+    />)}
   </div>;
 }
 
@@ -211,7 +218,7 @@ function DeviceTile({ device, hub, onOpen }: { device: DeviceDescriptor; hub: Hu
         {device.currentContext?.targetIdentifier ?? device.deviceId}
       </span>
       <button type="button" onClick={onOpen} aria-label={`打开 ${device.name}`}>
-        {device.state === 'OFFLINE' ? '查看' : '接管'}<ArrowUpRight size={16} aria-hidden />
+        {device.state === 'OFFLINE' || device.state === 'PREVIEW_ONLY' ? '查看' : '接管'}<ArrowUpRight size={16} aria-hidden />
       </button>
     </div>
   </article>;

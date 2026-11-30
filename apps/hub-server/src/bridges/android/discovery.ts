@@ -5,7 +5,7 @@ import { AdbServerNodeTcpConnector } from '@yume-chan/adb-server-node-tcp';
 import { AndroidScrcpyDriver } from './android-driver.js';
 import { openScrcpyTransport, readScrcpyServer } from './scrcpy-transport.js';
 import { UiAutomator2Probe } from './ui-automator.js';
-import { hostEnvironment } from './host-environment.js';
+import { hostEnvironment } from '../host-environment.js';
 
 export interface AndroidBinding {
   serial: string;

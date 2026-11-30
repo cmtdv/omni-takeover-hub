@@ -2,6 +2,7 @@ import type { DeviceDescriptor, HubToConsoleMessage, SessionControlState, Takeov
 
 export const stateLabels: Record<SessionControlState, string> = {
   OFFLINE: '离线',
+  PREVIEW_ONLY: '只读预览',
   AGENT_ACTIVE: 'Agent 运行中',
   AUTOFILL_IN_FLIGHT: '安全填密中',
   NEED_HUMAN_TAKEOVER: '等待人工',
@@ -21,7 +22,8 @@ const priorities: Record<SessionControlState, number> = {
   HUMAN_TAKEOVER: 2,
   AUTOFILL_IN_FLIGHT: 3,
   AGENT_ACTIVE: 4,
-  OFFLINE: 5,
+  PREVIEW_ONLY: 5,
+  OFFLINE: 6,
 };
 
 export function needsAttention(state: SessionControlState): boolean {

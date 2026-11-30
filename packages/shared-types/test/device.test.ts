@@ -3,7 +3,8 @@ import { sessionControlTransitions, type HubToSidecarMessage } from '../src/inde
 
 it('enumerates valid state transitions and requires an eligible state for takeover', () => {
   const states = Object.keys(sessionControlTransitions);
-  expect(states).toHaveLength(6);
+  expect(states).toHaveLength(7);
+  expect(sessionControlTransitions.PREVIEW_ONLY).toEqual(['OFFLINE']);
   for (const destinations of Object.values(sessionControlTransitions)) {
     expect(destinations.every((state) => states.includes(state))).toBe(true);
   }

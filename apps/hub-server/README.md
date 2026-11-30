@@ -22,3 +22,12 @@ Run `scripts/setup-android-adb.ps1` with the official [scrcpy 3.3.3 release](htt
 Android autofill checks the current package, focused password control, provisioned app list, exact policy, and credential binding before writing supported printable ASCII through the scrcpy control socket. Clipboard sync and audio are disabled. Raw video is withheld during autofill and for the rest of the affected app's foreground session. The bridge respects Android's screenshot restrictions. On an unsupported field or unverified package, use manual takeover.
 
 The matrix samples H.264 keyframes and an active takeover receives the full stream. Use a secure browser context with H.264 WebCodecs support. The hardware and codec determine end-to-end latency.
+## Windows UVC preview
+
+Set `HUB_UVC_PREVIEW_JSON` to enable a local iPhone capture-card preview. Leave it empty to keep capture disabled. Select the video input by its DirectShow device name. If the name is duplicated, set the zero-based `deviceNumber`.
+
+```json
+{"deviceId":"ios-preview","name":"iPhone preview","captureDevice":"USB Video","deviceNumber":0,"width":1280,"height":720}
+```
+
+The host needs FFmpeg with DirectShow support. Use the video input name printed by `ffmpeg -hide_banner -list_devices true -f dshow -i dummy` on the Windows host. The adapter streams one JPEG per second to authenticated operator consoles. It opens only the configured video input and does not record frames or transmit audio. Preview devices do not have a control lease or a browser login target. If the capture stops, fix the local input and restart the Hub.
