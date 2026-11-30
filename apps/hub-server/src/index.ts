@@ -7,6 +7,8 @@ export * from './policy/autofill-policy-engine.js';
 export * from './policy/circuit-breaker.js';
 export * from './vault/one-password-service-account.js';
 export * from './gateway/server.js';
+export { AndroidScrcpyDriver } from './bridges/android/android-driver.js';
+export { AndroidDiscovery } from './bridges/android/discovery.js';
 
 /**
  * Hub Server Entrypoint Stub (Implemented across TASK-01, TASK-03, TASK-05, TASK-07, TASK-08)

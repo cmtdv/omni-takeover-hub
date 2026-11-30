@@ -138,5 +138,6 @@ export interface MobileDeviceDriver {
     text: string;
     focusPoint?: NormalizedPoint;
     pressEnterAfter?: boolean;
+    expectedAppIdentifier?: string;
   }): Promise<void>;
 }

@@ -8,6 +8,7 @@ import type { HubToConsoleMessage, HubToSidecarMessage, SidecarToHubMessage, Tak
 import { consoleWebSocketProtocol } from '@omni-hub/shared-types';
 import { HubDatabase } from '../src/db/index.js';
 import { createHubServer } from '../src/gateway/server.js';
+import { AndroidScrcpyDriver } from '../src/bridges/android/android-driver.js';
 
 const deviceId = 'test-device';
 const agentName = 'test-agent';
@@ -229,4 +230,57 @@ it('permits operator autofill only through the acknowledged lease and configured
   hub.send({ type: 'LOGIN_FORM_CLEARED', deviceId, formToken: 'operator-form' });
   expect((await request).statusCode).toBe(200);
   expect(hub.control.sessions.getDevice(deviceId)?.state).toBe('HUMAN_TAKEOVER');
+});
+
+it('routes authorized Android video, local control and masked autofill through the same registry', async () => {
+  const hub = await setup(false);
+  const mobileId = 'fixture-android';
+  const appId = 'com.example.fixture';
+  hub.db.saveCredentialMetadata({
+    credentialId: secret.credentialId, source: '1password-service-account', label: 'Fixture Android',
+    allowedOrigins: [], allowedAppIds: [appId], usernameHint: '***', hasTotp: false, updatedAt: new Date(0).toISOString(),
+  });
+  hub.db.savePolicy({
+    ruleId: 'mobile-policy', enabled: true, agentPattern: agentName, devicePattern: mobileId,
+    targetIdentifier: appId, credentialId: secret.credentialId, autoSubmit: false, maxConsecutiveFailures: 2,
+  });
+  let observed = 0;
+  const sendText = vi.fn(async (_text: string) => {});
+  const touch = vi.fn(async () => {});
+  const viewport = { width: 720, height: 1280 };
+  const driver = new AndroidScrcpyDriver({
+    deviceId: mobileId, allowedApps: [appId],
+    probe: { observe: async () => ({ appId: observed < 2 ? appId : 'com.example.home', passwordFocused: observed++ < 2 }) },
+    openTransport: async () => ({
+      viewport, touch, sendText, key: async () => {}, launch: async () => {},
+      close: async () => {}, screenshotJpeg: async () => Buffer.from('fixture'),
+      watch(onPacket) {
+        onPacket({ type: 'configuration', data: Buffer.from([0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0x80]) });
+        onPacket({ type: 'data', keyframe: true, pts: 10n, data: Buffer.from([0, 0, 1, 0x65, 1]) });
+      },
+    }),
+  });
+  await driver.connect();
+  cleanup.push(() => driver.disconnect());
+  hub.control.attachAndroid({ deviceId: mobileId, agentName, name: 'Fixture Android' }, driver, () => {});
+  await waitFor(() => hub.local.messages.find((item) => item.type === 'ANDROID_VIDEO' && item.deviceId === mobileId));
+  const masked = await waitFor(() => hub.local.messages.find((item) =>
+    item.type === 'SCREENCAST_FRAME' && item.deviceId === mobileId && item.masked));
+  expect(masked.dataBase64).toBe('');
+  await waitFor(() => hub.db.listAudit().find((row) => row.deviceId === mobileId && row.action === 'autofill'));
+  expect(sendText).toHaveBeenCalledExactlyOnceWith(secret.password);
+  expect(hub.resolve).toHaveBeenCalledWith(expect.objectContaining({ credentialId: secret.credentialId }), { kind: 'mobile', appId }, false);
+  expect(JSON.stringify(hub.local.messages)).not.toContain(secret.password);
+  const route = `/api/devices/${mobileId}/lease`;
+  const response = await hub.post(route, { ttlMs: 10_000 });
+  expect(response.statusCode).toBe(201);
+  const { lease } = response.json<{ lease: TakeoverLease }>();
+  await waitFor(() => hub.local.messages.find((item) => item.type === 'LEASE_READY' && item.lease.leaseId === lease.leaseId));
+  for (const kind of ['mousePressed', 'mouseReleased']) {
+    hub.local.ws.send(JSON.stringify({ type: 'HUMAN_INPUT_EVENT', deviceId: mobileId, leaseId: lease.leaseId, event: { kind, x: 200, y: 300 } }));
+  }
+  await waitFor(() => touch.mock.calls.length === 2 ? true : undefined);
+  expect(touch.mock.calls).toEqual([['down', { x: 200, y: 300 }], ['up', { x: 200, y: 300 }]]);
+  hub.control.detachAndroid(mobileId);
+  expect(hub.control.sessions.getDevice(mobileId)?.state).toBe('OFFLINE');
 });

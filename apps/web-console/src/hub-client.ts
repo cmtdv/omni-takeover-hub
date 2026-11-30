@@ -7,7 +7,7 @@ import { reduceLeases, type LeaseAction } from './console-state';
 
 const configuredHub = process.env.NEXT_PUBLIC_HUB_URL ?? 'http://127.0.0.1:4780';
 export type Connection = 'signed-out' | 'connecting' | 'connected' | 'retrying';
-type Frame = Extract<HubToConsoleMessage, { type: 'SCREENCAST_FRAME' }>;
+type Frame = Extract<HubToConsoleMessage, { type: 'SCREENCAST_FRAME' | 'ANDROID_VIDEO' }>;
 type FrameListener = (frame?: Frame) => void;
 
 export class FrameStore {
@@ -28,9 +28,10 @@ export class FrameStore {
   }
 
   publish(frame: Frame): void {
-    this.#frames.set(frame.deviceId, frame.masked ? { ...frame, dataBase64: '' } : frame);
+    const safe = frame.type === 'SCREENCAST_FRAME' && frame.masked ? { ...frame, dataBase64: '' } : frame;
+    if (safe.type === 'SCREENCAST_FRAME' || safe.keyframe) this.#frames.set(safe.deviceId, safe);
     for (const listener of this.#subscribers.get(frame.deviceId) ?? []) {
-      listener(this.#frames.get(frame.deviceId));
+      listener(safe);
     }
   }
 
@@ -152,7 +153,8 @@ export function useHub() {
           break;
         case 'LEASE_READY': leaseDispatch({ type: 'ready', lease: message.lease }); break;
         case 'LEASE_ENDED': leaseDispatch({ type: 'ended', deviceId: message.deviceId, leaseId: message.leaseId }); break;
-        case 'SCREENCAST_FRAME': frames.publish(message); break;
+        case 'SCREENCAST_FRAME':
+        case 'ANDROID_VIDEO': frames.publish(message); break;
       }
     }
     async function connect() {

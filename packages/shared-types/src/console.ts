@@ -9,7 +9,18 @@ export type HubToConsoleMessage =
   | { type: 'INTERVENTION'; event: InterventionEvent }
   | { type: 'LEASE_READY'; lease: TakeoverLease }
   | { type: 'LEASE_ENDED'; deviceId: string; leaseId: string }
+  | AndroidVideoPacket
   | Extract<SidecarToHubMessage, { type: 'SCREENCAST_FRAME' }>;
+
+export interface AndroidVideoPacket {
+  type: 'ANDROID_VIDEO';
+  deviceId: string;
+  timestampUs: number;
+  viewport: { width: number; height: number };
+  codec: string;
+  keyframe: boolean;
+  dataBase64: string;
+}
 
 export const consoleWebSocketProtocol = 'omni-console-v1';
 

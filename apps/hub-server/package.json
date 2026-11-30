@@ -19,6 +19,11 @@
     "@omni-hub/cdp-sidecar": "workspace:^",
     "@omni-hub/dpapi-vault": "workspace:*",
     "@omni-hub/shared-types": "workspace:*",
+    "@yume-chan/adb": "^2",
+    "@yume-chan/adb-scrcpy": "^2",
+    "@yume-chan/adb-server-node-tcp": "^2",
+    "@yume-chan/scrcpy": "^2",
+    "@yume-chan/stream-extra": "^2",
     "fastify": "^5",
     "zod": "^4"
   },

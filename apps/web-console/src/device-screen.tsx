@@ -18,7 +18,7 @@ export function DeviceScreen({ device, frames, input }: {
   const allowed = useRef(false);
   const pressed = useRef<{ pointerId: number; x: number; y: number; button: 'left' | 'right' | 'middle' } | null>(null);
   const movedAt = useRef(0);
-  const [status, setStatus] = useState<'waiting' | 'masked' | 'ready'>('waiting');
+  const [status, setStatus] = useState<'waiting' | 'masked' | 'ready' | 'unsupported'>('waiting');
   const inputRef = useRef(input);
   inputRef.current = input;
 
@@ -26,7 +26,9 @@ export function DeviceScreen({ device, frames, input }: {
     const canvas = element.current;
     const context = canvas?.getContext('2d', { alpha: false });
     if (!canvas || !context) return;
-    let bitmap: ImageBitmap | undefined;
+    let bitmap: ImageBitmap | VideoFrame | undefined;
+    let decoder: VideoDecoder | undefined;
+    let codec: string | undefined;
     let queued: ReturnType<typeof requestAnimationFrame> | undefined;
     let version = 0;
     let disposed = false;
@@ -49,9 +51,62 @@ export function DeviceScreen({ device, frames, input }: {
     };
     const resize = new ResizeObserver(paint);
     resize.observe(canvas);
+    const stopVideo = () => {
+      if (decoder && decoder.state !== 'closed') decoder.close();
+      decoder = undefined;
+      codec = undefined;
+    };
     const stop = frames.subscribe(device.deviceId, (frame) => {
       const next = ++version;
       if (queued !== undefined) cancelAnimationFrame(queued);
+      if (frame?.type === 'ANDROID_VIDEO') {
+        if (typeof VideoDecoder === 'undefined') {
+          setStatus('unsupported');
+          return;
+        }
+        if (decoder && (codec !== frame.codec || decoder.state === 'closed' || decoder.decodeQueueSize > 6)) {
+          stopVideo();
+        }
+        if (!decoder && !frame.keyframe) return;
+        try {
+          if (!decoder) {
+            const current = new VideoDecoder({
+              output(video) {
+                if (disposed || decoder !== current) {
+                  video.close();
+                  return;
+                }
+                bitmap?.close();
+                bitmap = video;
+                allowed.current = true;
+                paint();
+                setStatus('ready');
+              },
+              error() {
+                if (decoder !== current) return;
+                stopVideo();
+                allowed.current = false;
+                setStatus('unsupported');
+              },
+            });
+            decoder = current;
+            codec = frame.codec;
+            current.configure({ codec, optimizeForLatency: true });
+          }
+          viewport.current = frame.viewport;
+          decoder.decode(new EncodedVideoChunk({
+            type: frame.keyframe ? 'key' : 'delta',
+            timestamp: frame.timestampUs,
+            data: Uint8Array.from(atob(frame.dataBase64), (character) => character.charCodeAt(0)),
+          }));
+        } catch {
+          stopVideo();
+          allowed.current = false;
+          setStatus('unsupported');
+        }
+        return;
+      }
+      if (decoder) stopVideo();
       if (!frame || frame.masked || !frame.dataBase64) {
         allowed.current = false;
         bitmap?.close();
@@ -107,6 +162,7 @@ export function DeviceScreen({ device, frames, input }: {
       canvas.removeEventListener('wheel', wheel);
       resize.disconnect();
       stop();
+      stopVideo();
       bitmap?.close();
     };
   }, [device.deviceId, device.streamInfo, frames]);
@@ -164,7 +220,8 @@ export function DeviceScreen({ device, frames, input }: {
     />
     {status !== 'ready' && <div className="screen__status">
       {status === 'masked' ? <EyeOff aria-hidden size={21} /> : <Monitor aria-hidden size={21} />}
-      <span>{status === 'masked' ? '敏感画面已遮罩' : device.state === 'OFFLINE' ? '设备离线' : '等待画面'}</span>
+      <span>{status === 'masked' ? '敏感画面已遮罩' : status === 'unsupported' ? '当前浏览器无法解码此视频'
+        : device.state === 'OFFLINE' ? '设备离线' : '等待画面'}</span>
     </div>}
   </div>;
 }

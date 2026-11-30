@@ -3,9 +3,11 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { chooseAppleExport, EncryptedDpapiVaultStore } from '@omni-hub/dpapi-vault';
+import { AndroidDiscovery } from './bridges/android/discovery.js';
 import { HubDatabase } from './db/index.js';
 import { createHubServer } from './gateway/server.js';
 import type { HubCredentialSource } from './gateway/hub-control.js';
+import { identifier } from './gateway/wire.js';
 import { OnePasswordServiceAccountProvider } from './vault/one-password-service-account.js';
 
 const accessConfig = z.object({
@@ -14,6 +16,16 @@ const accessConfig = z.object({
   sidecars: z.array(z.object({
     deviceId: z.string(), agentName: z.string(), name: z.string(), token: z.string(),
   })).default([]),
+});
+const androidConfig = z.object({
+  bindings: z.array(z.object({
+    serial: z.string().regex(/^[\w.:\[\]-]{1,192}$/),
+    deviceId: identifier, agentName: identifier, name: z.string().min(1).max(128),
+    allowedApps: z.array(z.string().regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/)).default([]),
+    uiAutomator2: z.object({ endpoint: z.string().min(1), sessionId: z.string().min(1) }).optional(),
+  })).min(1),
+  scrcpyServerPath: z.string().min(1),
+  scrcpyServerSha256: z.string().regex(/^[a-fA-F0-9]{64}$/),
 });
 
 async function main(): Promise<void> {
@@ -26,6 +38,12 @@ async function main(): Promise<void> {
     }
   }
   const access = accessConfig.parse(JSON.parse(process.env.HUB_ACCESS_JSON ?? '{}'));
+  const android = process.env.HUB_ANDROID_JSON ? androidConfig.parse(JSON.parse(process.env.HUB_ANDROID_JSON)) : undefined;
+  const devices = [...access.sidecars.map(({ deviceId }) => deviceId), ...(android?.bindings.map(({ deviceId }) => deviceId) ?? [])];
+  if (new Set(devices).size !== devices.length ||
+      (android && new Set(android.bindings.map(({ serial }) => serial)).size !== android.bindings.length)) {
+    throw new Error('Device bindings must be unique');
+  }
   const port = Number(process.env.HUB_PORT ?? 4780);
   const host = process.env.HUB_HOST ?? '127.0.0.1';
   if (!Number.isInteger(port) || port < 1 || port > 65_535 || (host !== '127.0.0.1' && host !== '::1')) {
@@ -80,16 +98,30 @@ async function main(): Promise<void> {
   };
   try {
     await refreshAppleMetadata();
-    const { app } = await createHubServer({
+    const { app, control } = await createHubServer({
       db, credentials: sources, access,
       consoleOrigins: (process.env.HUB_CONSOLE_ORIGINS ?? 'http://localhost:3000,http://127.0.0.1:3000')
         .split(',').map((origin) => origin.trim()).filter(Boolean),
     });
-    app.addHook('onClose', () => db.close());
-    await app.listen({ host, port });
+    const discovery = android && new AndroidDiscovery({
+      ...android, scrcpyServerPath: resolve(root, android.scrcpyServerPath),
+      adbPath: process.env.ADB_PATH ?? 'adb', ffmpegPath: process.env.FFMPEG_PATH ?? 'ffmpeg',
+    }, (binding, driver, lost) => control.attachAndroid(binding, driver, lost), (deviceId) => control.detachAndroid(deviceId));
+    app.addHook('onClose', async () => {
+      await discovery?.close();
+    });
+    try {
+      await discovery?.start();
+      await app.listen({ host, port });
+    } catch (error) {
+      await app.close().catch(() => {});
+      throw error;
+    }
     process.stdout.write('OmniTakeover Hub is listening on loopback.\n');
     for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-      process.once(signal, () => void app.close().catch(() => { process.exitCode = 1; }));
+      process.once(signal, () => {
+        void app.close().then(() => db.close()).catch(() => { process.exitCode = 1; });
+      });
     }
   } catch (error) {
     db.close();

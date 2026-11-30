@@ -1,10 +1,14 @@
 import { createPublicKey, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { WebSocket } from 'ws';
 import type {
-  BrowserSecretFields, ConsoleToHubMessage, CredentialMetadata, HubToConsoleMessage, HubToSidecarMessage,
+  AndroidVideoPacket, BrowserSecretFields, ConsoleToHubMessage, CredentialMetadata, HubToConsoleMessage, HubToSidecarMessage,
   InterventionEvent, SidecarToHubMessage, TakeoverLease, VaultSecretPayload, VerifiedAuthTarget,
 } from '@omni-hub/shared-types';
 import { sealBrowserSecret } from '@omni-hub/cdp-sidecar/secret-envelope';
+import type { AndroidScrcpyDriver } from '../bridges/android/android-driver.js';
+import type { ConnectedAndroid } from '../bridges/android/discovery.js';
+import type { AndroidLoginObservation } from '../bridges/android/ui-automator.js';
 import type { HubDatabase } from '../db/index.js';
 import { AutofillPolicyEngine } from '../policy/autofill-policy-engine.js';
 import { SessionRegistry } from '../sessions/session-registry.js';
@@ -31,7 +35,12 @@ interface Attempt {
   finish(outcome: Outcome): void;
 }
 
-interface Peer {
+interface InputLane {
+  inputQueue: Promise<void>;
+  queuedInput: number;
+}
+
+interface Peer extends InputLane {
   socket: WebSocket;
   principal: Sidecar;
   spki: string;
@@ -41,8 +50,16 @@ interface Peer {
   starting: boolean;
   pauseAck?: string;
   maskedUntil: number;
-  inputQueue: Promise<void>;
-  queuedInput: number;
+}
+
+interface AndroidPeer extends InputLane {
+  binding: ConnectedAndroid;
+  driver: AndroidScrcpyDriver;
+  poll?: ReturnType<typeof setInterval>;
+  observing: boolean;
+  lastPreview: number;
+  width: number;
+  height: number;
 }
 
 interface Waiter {
@@ -55,6 +72,7 @@ export class HubControl {
   readonly sessions: SessionRegistry;
   readonly #policy: AutofillPolicyEngine;
   readonly #peers = new Map<string, Peer>();
+  readonly #android = new Map<string, AndroidPeer>();
   readonly #consoles = new Map<WebSocket, string>();
   readonly #waiters = new Map<string, Set<Waiter>>();
 
@@ -92,7 +110,8 @@ export class HubControl {
         }
         if (!peer) {
           if (message.type !== 'SIDECAR_REGISTER' || !validSpki(message.publicKeySpkiBase64) ||
-              message.agentName !== principal.agentName || this.#peers.has(principal.deviceId)) {
+              message.agentName !== principal.agentName || this.#peers.has(principal.deviceId) ||
+              this.#android.has(principal.deviceId)) {
             socket.close(1008);
             return;
           }
@@ -138,17 +157,62 @@ export class HubControl {
         this.#send(socket, { type: 'LEASE_READY', lease });
       }
     }
+    for (const deviceId of this.#android.keys()) {
+      const lease = this.sessions.getTakeover(deviceId);
+      if (lease?.operatorId === operatorId) this.#send(socket, { type: 'LEASE_READY', lease });
+    }
+  }
+
+  attachAndroid(binding: ConnectedAndroid, driver: AndroidScrcpyDriver, lost: () => void): void {
+    const { deviceId } = binding;
+    if (this.#peers.has(deviceId) || this.#android.has(deviceId)) throw new Error('Device identity is already in use');
+    const { width, height } = driver.viewport;
+    const peer: AndroidPeer = {
+      binding, driver, observing: false, lastPreview: -Infinity, width, height,
+      inputQueue: Promise.resolve(), queuedInput: 0,
+    };
+    this.sessions.registerDevice({
+      ...binding, kind: 'android-phone', tags: [], lastSeenAt: new Date().toISOString(),
+      streamInfo: { width, height, fps: 1, transport: 'scrcpy-h264' },
+    });
+    this.sessions.transitionState(deviceId, this.#hasTrip(deviceId) ? 'CIRCUIT_BROKEN' : 'AGENT_ACTIVE');
+    this.#android.set(deviceId, peer);
+    try {
+      driver.watchVideo((frame) => this.#androidFrame(peer, frame), lost);
+    } catch {
+      this.detachAndroid(deviceId);
+      throw new Error('Android video could not be attached');
+    }
+    peer.poll = setInterval(() => void this.#pollAndroid(peer), 1_000);
+    peer.poll.unref();
+    this.#emitDevice(deviceId);
+    void this.#pollAndroid(peer);
+  }
+
+  detachAndroid(deviceId: string): void {
+    const peer = this.#android.get(deviceId);
+    if (!peer) return;
+    clearInterval(peer.poll);
+    this.#android.delete(deviceId);
+    this.sessions.transitionState(deviceId, 'OFFLINE');
+    this.#finishWaiters(deviceId, false);
+    this.#emitDevice(deviceId);
   }
 
   acquire(deviceId: string, operatorId: string, reason: TakeoverLease['reason'], ttlMs: number): TakeoverLease | null {
     const peer = this.#peers.get(deviceId);
-    if (!peer || peer.socket.readyState !== 1) {
+    const android = this.#android.get(deviceId);
+    if ((!peer || peer.socket.readyState !== 1) && !android) {
       return null;
     }
     const lease = this.sessions.acquireTakeover(deviceId, operatorId, reason, ttlMs);
     if (lease) {
-      this.#send(peer.socket, { type: 'SET_AGENT_PAUSE', paused: true, leaseId: lease.leaseId, expiresAt: lease.expiresAt });
-      this.#send(peer.socket, { type: 'SET_STREAM_PROFILE', fps: 30, quality: 75 });
+      if (peer) {
+        this.#send(peer.socket, { type: 'SET_AGENT_PAUSE', paused: true, leaseId: lease.leaseId, expiresAt: lease.expiresAt });
+        this.#send(peer.socket, { type: 'SET_STREAM_PROFILE', fps: 30, quality: 75 });
+      } else {
+        this.#broadcast({ type: 'LEASE_READY', lease }, lease.operatorId);
+      }
       this.#audit(deviceId, 'takeover_acquire', 'succeeded');
       this.#emitDevice(deviceId);
     }
@@ -157,11 +221,11 @@ export class HubControl {
 
   renew(holder: LeaseHolder, ttlMs: number): TakeoverLease | null {
     const peer = this.#peers.get(holder.deviceId);
-    if (!peer || peer.socket.readyState !== 1) {
+    if ((!peer || peer.socket.readyState !== 1) && !this.#android.has(holder.deviceId)) {
       return null;
     }
     const lease = this.sessions.renewTakeover(holder, ttlMs);
-    if (lease) {
+    if (lease && peer) {
       this.#send(peer.socket, { type: 'SET_AGENT_PAUSE', paused: true, leaseId: lease.leaseId, expiresAt: lease.expiresAt });
     }
     return lease;
@@ -169,7 +233,7 @@ export class HubControl {
 
   release(holder: LeaseHolder, resumeAgent: boolean): boolean {
     const peer = this.#peers.get(holder.deviceId);
-    if (resumeAgent && peer?.pauseAck !== holder.leaseId) {
+    if (resumeAgent && !this.#android.has(holder.deviceId) && peer?.pauseAck !== holder.leaseId) {
       return false;
     }
     if (!this.sessions.releaseTakeover(holder)) {
@@ -180,6 +244,8 @@ export class HubControl {
     }
     if (peer) {
       this.#applySessionState(peer, holder.leaseId);
+    } else {
+      this.#emitDevice(holder.deviceId);
     }
     if (resumeAgent && this.sessions.getDevice(holder.deviceId)?.state === 'AGENT_ACTIVE') {
       this.#resolveEvents(holder.deviceId, (event) => event.reason !== 'circuit_breaker_tripped');
@@ -200,6 +266,8 @@ export class HubControl {
       const peer = this.#peers.get(deviceId);
       if (peer) {
         this.#applySessionState(peer);
+      } else {
+        this.#emitDevice(deviceId);
       }
     }
     return true;
@@ -207,12 +275,13 @@ export class HubControl {
 
   requestHuman(deviceId: string, agentName: string, target: string, signal?: AbortSignal): Promise<boolean> {
     const peer = this.#peers.get(deviceId);
-    if (!peer || peer.principal.agentName !== agentName ||
+    const android = this.#android.get(deviceId);
+    if ((peer?.principal.agentName ?? android?.binding.agentName) !== agentName ||
         this.sessions.getDevice(deviceId)?.currentContext?.targetIdentifier !== target || signal?.aborted) {
       return Promise.resolve(false);
     }
     if (this.sessions.getDevice(deviceId)?.state === 'AGENT_ACTIVE') {
-      this.#escalate(peer, target, 'agent_requested');
+      this.#escalateDevice(deviceId, target, 'agent_requested');
     } else if (this.sessions.getDevice(deviceId)?.state === 'AUTOFILL_IN_FLIGHT') {
       return Promise.resolve(false);
     }
@@ -305,9 +374,112 @@ export class HubControl {
       this.sessions.transitionState(peer.principal.deviceId, 'OFFLINE');
       peer.socket.terminate();
     }
+    for (const deviceId of this.#android.keys()) {
+      this.detachAndroid(deviceId);
+    }
     for (const socket of this.#consoles.keys()) {
       socket.terminate();
     }
+  }
+
+  #androidFrame(peer: AndroidPeer, frame: AndroidVideoPacket): void {
+    const { deviceId } = peer.binding;
+    if (this.#android.get(deviceId) !== peer || peer.driver.masked) return;
+    const descriptor = this.sessions.getDevice(deviceId);
+    if (!descriptor || descriptor.state === 'AUTOFILL_IN_FLIGHT') return;
+    if (frame.viewport.width !== peer.width || frame.viewport.height !== peer.height) {
+      peer.width = frame.viewport.width;
+      peer.height = frame.viewport.height;
+      this.sessions.registerDevice({
+        ...descriptor, streamInfo: { ...descriptor.streamInfo, ...frame.viewport }, lastSeenAt: new Date().toISOString(),
+      });
+      this.#emitDevice(deviceId);
+    }
+    const controlled = descriptor.state === 'HUMAN_TAKEOVER';
+    const now = Date.now();
+    if (controlled || (frame.keyframe && now - peer.lastPreview >= 900)) {
+      if (frame.keyframe) peer.lastPreview = now;
+      this.#broadcast(frame);
+    }
+  }
+
+  async #pollAndroid(peer: AndroidPeer): Promise<void> {
+    const { deviceId } = peer.binding;
+    if (peer.observing || this.#android.get(deviceId) !== peer) return;
+    peer.observing = true;
+    try {
+      const state = await peer.driver.inspectLogin();
+      if (this.#android.get(deviceId) !== peer) return;
+      const device = this.sessions.getDevice(deviceId);
+      const prior = device?.currentContext;
+      if (state?.appId !== prior?.targetIdentifier || Boolean(state?.passwordFocused) !== Boolean(prior?.detectedAuthFields?.length)) {
+        this.sessions.updateContext(deviceId, state ? {
+          targetIdentifier: state.appId, detectedAuthFields: state.passwordFocused ? ['password'] : [],
+        } : undefined);
+        this.#emitDevice(deviceId);
+      }
+      if (state?.passwordFocused && device?.state === 'AGENT_ACTIVE') {
+        await this.#androidAutofill(peer, state);
+      }
+    } catch {
+      // Only generic state and audit codes cross the local driver boundary.
+    } finally {
+      peer.observing = false;
+    }
+  }
+
+  async #androidAutofill(peer: AndroidPeer, state: AndroidLoginObservation): Promise<void> {
+    const { deviceId, agentName } = peer.binding;
+    const target = { kind: 'mobile', appId: state.appId } as const;
+    const decide = () => this.#policy.evaluate({ deviceId, agentName, verifiedTarget: target });
+    const decision = decide();
+    if (decision.status === 'circuit_open') {
+      this.sessions.transitionState(deviceId, 'CIRCUIT_BROKEN');
+      this.#emitDevice(deviceId);
+      return;
+    }
+    const metadata = decision.status === 'allowed' && peer.driver.permitsApp(state.appId)
+      ? this.db.listCredentialMetadata().find((record) =>
+        record.credentialId === decision.rule.credentialId && record.allowedAppIds.includes(state.appId))
+      : undefined;
+    if (decision.status !== 'allowed' || !metadata) {
+      this.#audit(deviceId, 'autofill', 'denied');
+      this.#escalateDevice(deviceId, state.appId, 'unknown_credential');
+      return;
+    }
+    await this.sessions.runAutofill(deviceId, async () => {
+      this.#emitDevice(deviceId);
+      this.#broadcast({
+        type: 'SCREENCAST_FRAME', deviceId, timestamp: Date.now(), format: 'jpeg', dataBase64: '',
+        topLevelOrigin: state.appId, pageTitle: state.appId, masked: true,
+      });
+      let leftLogin = false;
+      try {
+        const payload = await this.credentials.resolve(metadata, target, false);
+        if (this.#android.get(deviceId) !== peer) return;
+        const current = decide();
+        if (!payload?.password || current.status !== 'allowed' || current.rule.ruleId !== decision.rule.ruleId ||
+            current.rule.credentialId !== metadata.credentialId || current.rule.autoSubmit !== decision.rule.autoSubmit) {
+          this.#audit(deviceId, 'autofill', 'denied');
+          this.#escalateDevice(deviceId, state.appId, 'unknown_credential');
+          return;
+        }
+        await peer.driver.blindInjectText({
+          text: payload.password, expectedAppIdentifier: state.appId, pressEnterAfter: current.rule.autoSubmit,
+        });
+        await delay(maskMs);
+        const after = await peer.driver.inspectLogin();
+        leftLogin = after !== null && (after.appId !== state.appId || !after.passwordFocused);
+      } catch {
+        // A failed transport or unverified result counts as a failed attempt.
+      }
+      if (this.#android.get(deviceId) !== peer) return;
+      this.#audit(deviceId, 'autofill', leftLogin ? 'succeeded' : 'failed');
+      const event = this.#policy.circuitBreaker.recordOutcome(
+        deviceId, state.appId, leftLogin ? 'left_login' : 'still_in_login', decision.rule.maxConsecutiveFailures,
+      );
+      if (event) this.#tripDevice(event);
+    }).finally(() => this.#emitDevice(deviceId));
   }
 
   #register(peer: Peer, viewport: { width: number; height: number }): void {
@@ -467,10 +639,7 @@ export class HubControl {
         deviceId, origin, outcome, currentPolicy.rule.maxConsecutiveFailures,
       );
       if (intervention) {
-        this.db.saveIntervention(intervention);
-        this.sessions.transitionState(deviceId, 'CIRCUIT_BROKEN');
-        this.#broadcast({ type: 'INTERVENTION', event: intervention });
-        this.#applySessionState(peer);
+        this.#tripDevice(intervention);
       }
     }).catch(() => {
       if (this.#peers.get(deviceId) === peer && peer.form) {
@@ -529,7 +698,17 @@ export class HubControl {
   }
 
   #escalate(peer: Peer, targetIdentifier: string, reason: 'unknown_credential' | 'agent_requested'): void {
-    const { deviceId } = peer.principal;
+    this.#escalateDevice(peer.principal.deviceId, targetIdentifier, reason);
+  }
+
+  #tripDevice(event: InterventionEvent): void {
+    this.db.saveIntervention(event);
+    this.sessions.transitionState(event.deviceId, 'CIRCUIT_BROKEN');
+    this.#broadcast({ type: 'INTERVENTION', event });
+    this.#publishState(event.deviceId);
+  }
+
+  #escalateDevice(deviceId: string, targetIdentifier: string, reason: 'unknown_credential' | 'agent_requested'): void {
     if (!this.sessions.transitionState(deviceId, 'NEED_HUMAN_TAKEOVER')) {
       return;
     }
@@ -539,7 +718,13 @@ export class HubControl {
     };
     this.db.saveIntervention(event);
     this.#broadcast({ type: 'INTERVENTION', event });
-    this.#applySessionState(peer);
+    this.#publishState(deviceId);
+  }
+
+  #publishState(deviceId: string): void {
+    const peer = this.#peers.get(deviceId);
+    if (peer) this.#applySessionState(peer);
+    else this.#emitDevice(deviceId);
   }
 
   #applySessionState(peer: Peer, priorLeaseId?: string): void {
@@ -562,6 +747,11 @@ export class HubControl {
         this.#applySessionState(peer, leaseId);
       }
     }
+    const mobile = this.#android.get(deviceId);
+    if (mobile) {
+      this.#queueInput(mobile, () => mobile.driver.cancelPointer());
+      if (cause !== 'released') this.#emitDevice(deviceId);
+    }
     this.#broadcast({ type: 'LEASE_ENDED', deviceId, leaseId }, operatorId);
     try {
       this.#audit(deviceId, 'takeover_release', cause === 'expired' ? 'expired' : 'succeeded');
@@ -572,17 +762,23 @@ export class HubControl {
 
   #forwardInput(operatorId: string, message: ConsoleToHubMessage): void {
     const peer = this.#peers.get(message.deviceId);
-    if (!peer || peer.pauseAck !== message.leaseId || peer.queuedInput >= 256) {
-      return;
-    }
-    peer.queuedInput++;
-    peer.inputQueue = peer.inputQueue.then(async () => {
+    const android = this.#android.get(message.deviceId);
+    const lane = peer ?? android;
+    if (!lane || (peer && peer.pauseAck !== message.leaseId)) return;
+    this.#queueInput(lane, async () => {
       await this.sessions.runHumanCommand({ deviceId: message.deviceId, leaseId: message.leaseId, operatorId }, async () => {
-        this.#send(peer.socket, { type: 'HUMAN_INPUT_EVENT', leaseId: message.leaseId, event: message.event });
+        if (peer) this.#send(peer.socket, { type: 'HUMAN_INPUT_EVENT', leaseId: message.leaseId, event: message.event });
+        else if (this.#android.get(message.deviceId) === android) await android?.driver.operatorInput(message.event);
       });
-    }).catch(() => {
+    });
+  }
+
+  #queueInput(lane: InputLane, action: () => Promise<void>): void {
+    if (lane.queuedInput >= 256) return;
+    lane.queuedInput++;
+    lane.inputQueue = lane.inputQueue.then(action).catch(() => {
       // Input contents and socket failures stay out of diagnostics.
-    }).finally(() => { peer.queuedInput--; });
+    }).finally(() => { lane.queuedInput--; });
   }
 
   #audit(deviceId: string, action: 'autofill' | 'takeover_acquire' | 'takeover_release',
@@ -619,7 +815,7 @@ export class HubControl {
   #broadcast(message: HubToConsoleMessage, operatorId?: string): void {
     for (const [socket, owner] of this.#consoles) {
       if ((operatorId === undefined || owner === operatorId) &&
-          (message.type !== 'SCREENCAST_FRAME' || socket.bufferedAmount < 1_500_000)) {
+          ((message.type !== 'SCREENCAST_FRAME' && message.type !== 'ANDROID_VIDEO') || socket.bufferedAmount < 1_500_000)) {
         this.#send(socket, message);
       }
     }
